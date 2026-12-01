@@ -1,0 +1,21 @@
+---
+name: a-test-environments-parser-deletes-the-property-you-assert
+description: A DOM test environment drops a CSS value its parser rejects (the assertion reads "") and RESPELLS one it accepts (the assertion fails for correct code), so both directions measure the harness; probe what it keeps, push the expectation through the same parser, and move the pixel claim to the browser
+metadata:
+  type: feedback
+scope: global
+---
+
+A simulated DOM is a PARSER as well as a document, and it deletes what it cannot parse.
+A declaration it rejects is absent from BOTH the CSSOM property and the `style` ATTRIBUTE, so the value never reaches your assertion in any form, and the failure says nothing about the product.
+
+**Why it matters:** the assertion does not error, it reads an EMPTY STRING. `Number.parseFloat("")` is `NaN`, a `.toContain()` on `""` fails, and a regex over `""` finds nothing — so the test looks like a product defect, and the obvious repair (loosen the matcher, parse more cleverly, assert a substring) writes a test that asserts the harness's silence for ever. The modern CSS the product deliberately uses is exactly what these parsers reject, so this lands on the newest, most careful line in the file.
+
+**How to apply:**
+- PROBE before you assert. Render a throwaway element carrying the real style object and print `getAttribute("style")`, the parsed property and `getComputedStyle` together. Force the values into a failure message (`expect({…}).toBe("PRINT")`) — a `console.log` is swallowed by the runner.
+- Split the claim by what each environment can SEE: assert the artifact's extent in its own units (time, counts, data attributes) in the simulated DOM, and assert PIXELS in a real browser, where a rendered width is a real measurement. Say in the test file which half lives where, so the next reader does not "fix" the gap by adding a blind assertion.
+- The same rule covers the environment's other amputations: spawning a subprocess can fail (`spawnSync git ENOENT`) in a DOM environment that works in the node one, so a repo-level check belongs in a node-environment file rather than wrapped in a try/catch that turns absence into a pass.
+- **The parser also NORMALISES what it keeps, which fails in the opposite direction.** A value it accepts is read back in its own spelling, so comparing the rendered value against the string your production function RETURNED fails for a correct implementation — and the two tempting repairs are both wrong: hard-coding the environment's spelling pins its formatting rather than the product, and loosening to a substring stops asserting the value. Push the EXPECTATION through the same parser (set it on a throwaway element and read the property back), so the comparison is like with like and the claim stays "this is drawn by that function" rather than "this is that colour today". Comparing the subject against a SIBLING element in the same document does the same job where one exists.
+- An assertion whose observed value is `""`, `NaN`, `undefined` or an empty list is a claim about the ENVIRONMENT until you have proved the environment keeps that value. This is the `[[absence-needs-a-probe-that-could-see-presence]]` rule applied to the harness itself.
+
+**Measured 2026-11-17** (your-project, the timeline strip): jsdom rejects `width: max(0px, 2.3316%)` outright — the probe's `style` attribute read `position: absolute; left: 1.5%; box-shadow: inset 1px 0 0 #0b0b12, inset -1px 0 0 #0b0b12;` with no width at all, while `left` and `box-shadow` survived verbatim in the attribute, the property and the computed style. Every band in that row is positioned with `max(0px, …%)` so a very short band cannot compute a negative width, so NO jsdom test in that repo can assert a band's rendered width or the 0 px adjacency of two bands; both moved to the Playwright pass, and the jsdom file now asserts time and `left` only. **Measured 2026-11-24, same row:** the normalising half — an element given `linear-gradient(90deg, #ff5db1 50%, #7a2d57 50%)` reads back `linear-gradient(90deg, rgb(255, 93, 177) 50%, rgb(122, 45, 87) 50%)`, so five colour rows failed against their own producing function until the expectation was pushed through a probe element. Related: `[[a-mention-is-not-a-property]]`, `[[verify-in-the-consumers-condition]]`.

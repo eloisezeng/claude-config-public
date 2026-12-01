@@ -88,6 +88,18 @@ def _get(lines, key):
 
 UNREADABLE = "UNREADABLE"
 
+# `on: pull_request: {}` is an EMPTY flow mapping. It is YAML's way of writing "this event, with no
+# filters", and GitHub reads it exactly as a `pull_request:` key with nothing under it: every
+# pull request, every type, every path. Refusing it as unreadable made a repo whose only workflow is
+# written that way report NOT-GREEN forever with an EMPTY required set, which is the permanent
+# fail-closed a parser gap produces rather than a verdict (measured 2026-12-01 on
+# your-org/your-university_food's checks.yml, whose three checks were all green).
+#
+# Only the literally empty mapping is admitted. `{types: [opened]}` and `{paths: [x]}` carry
+# filters this parser genuinely cannot read, and they stay UNREADABLE.
+def _is_empty_flow_mapping(inline):
+    return inline.strip() in ("{}", "{ }")
+
 def path_filter(yml, event):
     """-> ('paths'|'paths-ignore', [pattern, ...]) | None (no filter) | UNREADABLE."""
     on = _get(yml.split("\n"), "on")
@@ -98,6 +110,7 @@ def path_filter(yml, event):
     ev = _get(kids, event)
     if ev is None: return None
     ev_inline, ev_kids = ev
+    if ev_inline and _is_empty_flow_mapping(ev_inline): return None   # `pull_request: {}` -- no filter
     if ev_inline: return UNREADABLE          # a flow mapping, e.g. `pull_request: {paths: [x]}`
     got = [(k, g) for k in ("paths", "paths-ignore") for g in [_get(ev_kids, k)] if g is not None]
     if not got: return None
@@ -174,6 +187,7 @@ def event_types(yml, event):
     ev = _get(kids, event)
     if ev is None: return None
     ev_inline, ev_kids = ev
+    if ev_inline and _is_empty_flow_mapping(ev_inline): return None   # `pull_request: {}` -- default types
     if ev_inline: return UNREADABLE          # a flow mapping, e.g. `pull_request: {types: [opened]}`
     t = _get(ev_kids, "types")
     if t is None: return None

@@ -41,6 +41,14 @@ table the typed surface clamps with, so a key cannot be guarded on one route and
 (`[[encode-the-invariant-in-the-shape-not-another-guard]]`). Patching the readers one at a time
 leaves the next reader to be written unguarded.
 
+A second instance, measured 2026-11-30: a lane asked for a refusal, and the refusal LOOKED
+already built, because the request schema validated the field's whole object shape and every
+sender over the contract earned a `shape:` code one layer earlier. The sibling was the newer
+surface: a Model Context Protocol tool read its document with a parse-to-an-object check and
+called the same handler directly, dropping a forged value silently. The rule that follows is to
+enumerate the writers of the FIELD before calling a bad-data finding unreachable, and to expect
+the unvalidated writer to be the newest surface rather than the oldest.
+
 Related: `[[the-product-may-already-own-the-write-path]]` (which route to use once a write is
 needed), `[[a-blocked-write-may-be-a-no-op]]` (whether the write is needed at all), and
 `[[absence-needs-a-probe-that-could-see-presence]]` (the general shape of proving a negative).

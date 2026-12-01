@@ -88,6 +88,70 @@ warn_unindexed() {
   fi
 }
 
+front_matter_field() {
+  # Print one top-level front-matter field's value, unquoted; empty when absent.
+  awk -v k="$2" '
+    NR==1 { if ($0 !~ /^---[[:space:]]*$/) exit; next }
+    /^---[[:space:]]*$/ { exit }
+    $0 ~ "^" k ":" { sub("^" k ":[[:space:]]*", ""); gsub(/^"|"$/, ""); print; exit }
+  ' "$1"
+}
+
+promote_global() {
+  # Move one global-scoped memory into the flat store AND move its index line
+  # with it, as ONE step. Before 2026-11-20 promotion moved only the body: the
+  # project index kept a line naming a file that was gone, the global index got
+  # no line, and the only signal was an UNINDEXED entry in a log nobody reads
+  # (measured: three bodies loaded by no session, one for nine days).
+  #
+  # Order is deliberate: append the global line first, then move the body, then
+  # drop the project line, so a run killed part-way leaves a duplicate pointer,
+  # never a body that no index names. The project index is rewritten THROUGH any
+  # symlink (cat >, never mv over it), because an opted-in project's MEMORY.md is
+  # a link into a tracked tree and replacing the link would detach it.
+  #   $1 source memory file   $2 destination in the global store
+  #   $3 project MEMORY.md    $4 global MEMORY.md   $5 move|drop (drop: identical body already stored)
+  local src="$1" dest="$2" pindex="$3" gindex="$4" how="$5" file line="" desc tmpf
+  file="$(basename "$src")"
+  [ -f "$pindex" ] && line="$(grep -F "($file)" "$pindex" | head -n 1)"
+  if [ -z "$line" ]; then
+    desc="$(front_matter_field "$src" description)"
+    [ -n "$desc" ] || desc="$(front_matter_field "$src" name)"
+    line="- [${file%.md}]($file) — $desc"
+  fi
+  if ! { [ -f "$gindex" ] && grep -qF "($file)" "$gindex"; }; then
+    mkdir -p "$(dirname "$gindex")"
+    printf '%s\n' "$line" >>"$gindex"
+    log "indexed global/$file"
+  fi
+  if [ "$how" = move ]; then
+    mkdir -p "$(dirname "$dest")"
+    mv "$src" "$dest"
+    log "promoted global/$file"
+  else
+    rm -f "$src"
+    log "deduped (already global) global/$file"
+  fi
+  if [ -f "$pindex" ] && grep -qF "($file)" "$pindex"; then
+    # `>"$pindex"` truncates BEFORE cat runs, so rewrite only once the filtered copy
+    # provably exists: grep exits 0 (lines kept) or 1 (none kept); 2 is an error.
+    local grc=0
+    if tmpf="$(mktemp "${TMPDIR:-/tmp}/sync-memories-index.XXXXXX")" && [ -f "$tmpf" ]; then
+      grep -vF "($file)" "$pindex" >"$tmpf" || grc=$?
+      if [ "$grc" -le 1 ]; then
+        cat "$tmpf" >"$pindex"
+        log "moved index line for global/$file out of $pindex"
+      else
+        log "FAILED to drop index line for global/$file from $pindex (grep rc=$grc); left unchanged"
+      fi
+      rm -f "$tmpf"
+    else
+      log "FAILED to drop index line for global/$file from $pindex (mktemp); left unchanged"
+    fi
+  fi
+  warn_unindexed "$file" "$gindex"
+}
+
 for root in claude claude1; do
   base="$HOME/.$root/projects"
   [ -d "$base" ] || continue
@@ -126,20 +190,18 @@ for root in claude claude1; do
     dest="$MEM_ROOT/global/$file"        # FLAT global namespace
     index="$MEM_ROOT/global/MEMORY.md"
 
+    pindex="$(dirname "$f")/MEMORY.md"   # the project index that names this body
+
     if [ -e "$dest" ]; then
       if cmp -s "$f" "$dest"; then
-        rm -f "$f"                        # identical already in store: drop local, no symlink
-        log "deduped (already global) global/$file"
-        warn_unindexed "$file" "$index"   # body is in the store but may not be indexed yet
+        # identical already in store: drop local, no symlink, index line moves too
+        promote_global "$f" "$dest" "$pindex" "$index" drop
       else
         log "CONFLICT (skipped, repo differs): global/$file"
       fi
       continue
     fi
 
-    mkdir -p "$(dirname "$dest")"
-    mv "$f" "$dest"                        # move into store; NO symlink-back
-    log "promoted global/$file"
-    warn_unindexed "$file" "$index"
+    promote_global "$f" "$dest" "$pindex" "$index" move   # NO symlink-back
   done < <(find "$base" -type f -path '*/memory/*.md' 2>/dev/null)
 done

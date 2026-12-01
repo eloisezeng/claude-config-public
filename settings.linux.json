@@ -26,6 +26,46 @@
             "command": "bash \"$HOME/claude-config/inject-global-memory.sh\""
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/claude-config/inject-global-memory.sh\" --part=2"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/claude-config/inject-global-memory.sh\" --part=3"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/claude-config/inject-global-memory.sh\" --part=4"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/claude-config/inject-global-memory.sh\" --part=5"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/claude-config/inject-global-memory.sh\" --part=6"
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [

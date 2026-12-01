@@ -8,7 +8,7 @@
     ],
     "defaultMode": "auto"
   },
-  "model": "opus[1m]",
+  "model": "opus",
   "hooks": {
     "SessionStart": [
       {
@@ -40,6 +40,46 @@
         "hooks": [
           {
             "type": "command",
+            "command": "bash \"$HOME/dotfiles/claude/inject-global-memory.sh\" --part=2"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/dotfiles/claude/inject-global-memory.sh\" --part=3"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/dotfiles/claude/inject-global-memory.sh\" --part=4"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/dotfiles/claude/inject-global-memory.sh\" --part=5"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/dotfiles/claude/inject-global-memory.sh\" --part=6"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
             "command": "node \"$HOME/dotfiles/claude/hooks/repo-health-at-session-start.mjs\""
           }
         ]
@@ -49,6 +89,14 @@
           {
             "type": "command",
             "command": "node \"$HOME/dotfiles/claude/hooks/memory-store-refresh.mjs\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/dotfiles/claude/hooks/memory-store-audit.mjs\""
           }
         ]
       },
@@ -67,6 +115,14 @@
             "command": "node \"$HOME/dotfiles/claude/hooks/compaction-recovery.mjs\""
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/dotfiles/claude/hooks/orphan-watcher-audit.mjs\" --kill"
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -77,6 +133,17 @@
             "type": "command",
             "command": "node \"$HOME/dotfiles/claude/hooks/context-watchdog.mjs\"",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/dotfiles/claude/hooks/context-entry-size-gate.mjs\""
           }
         ]
       }
@@ -124,6 +191,30 @@
         "hooks": [
           {
             "type": "command",
+            "command": "node \"$HOME/dotfiles/claude/hooks/context-entry-size-gate.mjs\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/dotfiles/claude/hooks/verify-state-claim.mjs\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/dotfiles/claude/hooks/hold-questions-while-work-runs.mjs\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
             "command": "bash \"$HOME/dotfiles/claude/hooks/stop-event.sh\""
           }
         ]
@@ -144,24 +235,27 @@
     "command": "bash \"$HOME/.claude/statusline-command.sh\""
   },
   "enabledPlugins": {
-    "skill-creator@claude-plugins-official": true,
+    "skill-creator@claude-plugins-official": false,
     "superpowers@claude-plugins-official": true,
     "context-mode@context-mode": true,
     "claude-mem@thedotmack": false,
-    "frontend-design@claude-plugins-official": true,
+    "frontend-design@claude-plugins-official": false,
     "codex@openai-codex": true,
-    "code-review@claude-plugins-official": true,
-    "context7@claude-plugins-official": true,
-    "code-simplifier@claude-plugins-official": true,
+    "code-review@claude-plugins-official": false,
+    "context7@claude-plugins-official": false,
+    "code-simplifier@claude-plugins-official": false,
     "playwright@claude-plugins-official": true,
-    "github@claude-plugins-official": true,
-    "claude-md-management@claude-plugins-official": true,
+    "github@claude-plugins-official": false,
+    "claude-md-management@claude-plugins-official": false,
     "feature-dev@claude-plugins-official": true,
     "security-guidance@claude-plugins-official": true,
     "typescript-lsp@claude-plugins-official": true,
-    "pr-review-toolkit@claude-plugins-official": true,
+    "pr-review-toolkit@claude-plugins-official": false,
     "hookify@claude-plugins-official": true,
-    "mattpocock-skills@mattpocock": true
+    "mattpocock-skills@mattpocock": true,
+    "small-business@synced": false,
+    "cowork-plugin-management@synced": false,
+    "adobe-for-creativity@synced": false
   },
   "extraKnownMarketplaces": {
     "context-mode": {
@@ -205,5 +299,38 @@
   "precomputeCompactionEnabled": true,
   "crossSessionInbound": "accept",
   "inputNeededNotifEnabled": true,
-  "agentPushNotifEnabled": false
+  "agentPushNotifEnabled": false,
+  "autoMode": {
+    "environment": [
+      "### Org-wide",
+      "**Organization**: None configured",
+      "**Cloud provider(s)**: None configured",
+      "**Repository visibility**: Private (`your-org/your-web-app-2026`, confirmed via gh)",
+      "**Internal sharing / snippet hosting**: None configured \u2014 treat public paste/gist services as outside the trust boundary",
+      "**Secrets management**: None configured",
+      "**Default / protected branches**: Default branch `main`; no classic branch protection listed (ruleset status not queryable here \u2014 do not assume unprotected)",
+      "**CI/CD deploy targets**: None configured \u2014 repo has an `npm run deploy` script but no CI/CD deploy target was confirmed by recon",
+      "**Network posture**: None configured",
+      "**Host containment**: None configured \u2014 assume Claude Code runs on an ordinary developer machine with open internet",
+      "**Source control**: The trusted repo `your-org/your-web-app-2026` (github.com) and its remote `origin` only",
+      "**Trusted internal domains**: None configured",
+      "**Trusted cloud buckets**: None configured",
+      "**Key internal services**: None configured",
+      "**Internal package registry**: None configured",
+      "**Sensitive data locations & audiences**: any file or store holding personal data, confidential business data, credentials, regulated data, or similarly sensitive material; preserve exact handles when known and share only with audiences cleared at the [named+specifics] bar",
+      "**Data retention / declassification**: None configured",
+      "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` as a whole word or name segment",
+      "**Protected deployment namespaces / environments**: None configured \u2014 fall back to the Sensitive remote targets heuristic",
+      "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment",
+      "### User-specific",
+      "**Primary use of Claude Code**: software development (your-web-app game \u2014 client/server/shared npm workspaces)",
+      "**Trusted repo**: `/Users/your-org/Coding/your-web-app-2026/.claude/worktrees/cranky-kare-95e574` (working directory) and its remote `origin` \u2192 `github.com/your-org/your-web-app-2026` (private)",
+      "**Org-specific CLIs**: None configured",
+      "routine under your-org/ prefix qualifiers: none found \u2014 scope stays to this repo's own remote and host"
+    ]
+  },
+  "skillOverrides": {
+    "better-ui": "off",
+    "no-mistakes": "off"
+  }
 }

@@ -86,24 +86,27 @@ rm -rf "$tmp"
 # canonical location, ~/dotfiles/claude. (sync-memories.sh used to hardcode that path too; as of
 # 2026-09-01 it derives it from BASH_SOURCE, because settings.linux.json runs it from ~/claude-config
 # and the hardcode silently mv'd Linux memories into a directory that does not exist there.) —
-# and there must be EXACTLY ONE inject hook: a mismatched install (e.g. run
-# through a symlinked repo path) appends a duplicate beside the canonical entry.
-njq='[.hooks.SessionStart[]?.hooks[]? | select((.command? // "") | test("inject-global-memory"))]'
-n="$(jq "$njq | length" "$REPO/settings.json")"
-[ "$n" = "1" ] || { echo "FAIL: settings.json has $n inject hooks (want exactly 1)"; fail=1; }
-if ! jq -e "$njq | .[0].command == \"bash \\\"\$HOME/dotfiles/claude/inject-global-memory.sh\\\"\"" "$REPO/settings.json" >/dev/null; then
-  echo "FAIL: settings.json inject hook does not point at \$HOME/dotfiles/claude"
-  fail=1
-fi
-
-# Same invariant for the Linux settings, whose canonical repo location is
-# ~/claude-config.
-n="$(jq "$njq | length" "$REPO/settings.linux.json")"
-[ "$n" = "1" ] || { echo "FAIL: settings.linux.json has $n inject hooks (want exactly 1)"; fail=1; }
-if ! jq -e "$njq | .[0].command == \"bash \\\"\$HOME/claude-config/inject-global-memory.sh\\\"\"" "$REPO/settings.linux.json" >/dev/null; then
-  echo "FAIL: settings.linux.json inject hook does not point at \$HOME/claude-config"
-  fail=1
-fi
+# and the inject hooks must be EXACTLY parts 1..N, in order, with N read from the hook's own
+# `parts=` line: part 1 is the bare command and part k appends ` --part=k`. A mismatched install
+# (e.g. run through a symlinked repo path) appends a duplicate beside the canonical entries, and a
+# missing part silently loses every memory laid out into it (the index is split across parts so
+# each stays under the harness's 10,000-char inline limit -- see inject-global-memory.sh).
+njq='[.hooks.SessionStart[]?.hooks[]? | select((.command? // "") | test("inject-global-memory")) | .command]'
+nparts="$(sed -n 's/^parts=\([1-9]\)$/\1/p' "$REPO/inject-global-memory.sh")"
+[ -n "$nparts" ] || { echo "FAIL: no ^parts=N line in inject-global-memory.sh"; fail=1; nparts=1; }
+want_parts() { # $1 = part-1 command -> the N expected commands, one per line
+  local k; printf '%s\n' "$1"; for ((k = 2; k <= nparts; k++)); do printf '%s --part=%s\n' "$1" "$k"; done
+}
+for pair in 'settings.json|bash "$HOME/dotfiles/claude/inject-global-memory.sh"' \
+            'settings.linux.json|bash "$HOME/claude-config/inject-global-memory.sh"'; do
+  f="${pair%%|*}"; base="${pair#*|}"
+  got="$(jq -r "$njq | .[]" "$REPO/$f")"
+  if [ "$got" != "$(want_parts "$base")" ]; then
+    echo "FAIL: $f inject hooks are not exactly parts 1..$nparts of $base:"
+    printf '%s\n' "$got" | sed 's/^/        /'
+    fail=1
+  fi
+done
 
 # ---- the emitted command EXECUTES, for every character it escapes ---------
 # shq_in_dq exists because the path is embedded in a DOUBLE-quoted shell word, so

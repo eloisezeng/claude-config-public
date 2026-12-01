@@ -17,6 +17,16 @@ if [ "$fail" = 0 ] && [ "$sh_budget" != "$mjs_budget" ]; then
   echo "FAIL: budget drift — sh=$sh_budget mjs=$mjs_budget (raise BOTH or neither)"; fail=1
 fi
 
+# The layout has three more knobs, and a drift in any of them moves an entry into a
+# different part (or out of every part) on one OS only.
+for knob in "parts|PARTS" "part_bytes|PART_BYTES" "min_hook|MIN_HOOK"; do
+  k_sh="${knob%%|*}"; k_mjs="${knob#*|}"
+  v_sh="$(grep -E "^$k_sh=[0-9]+$" "$root/inject-global-memory.sh" | head -1 | cut -d= -f2)"
+  v_mjs="$(grep -E "^const $k_mjs = [0-9]+;$" "$root/inject-global-memory.mjs" | head -1 | grep -Eo '[0-9]+')"
+  if [ -z "$v_sh" ] || [ -z "$v_mjs" ]; then echo "FAIL: no $k_sh= / const $k_mjs anchor (moved?)"; fail=1
+  elif [ "$v_sh" != "$v_mjs" ]; then echo "FAIL: $k_sh drift — sh=$v_sh mjs=$v_mjs"; fail=1; fi
+done
+
 # The budget number is only half the contract. In 2026-09 the two runtimes had the
 # SAME budget but produced different output: the bash hook sliced with `head -c`
 # (BYTES) against a cap it tested with ${#out} (CHARACTERS), so ~166 chars of
@@ -24,8 +34,9 @@ fi
 # nothing. Assert the OUTPUT, which is what actually reaches the model.
 if command -v node >/dev/null 2>&1; then
   export CLAUDE_GLOBAL_MEMORY_DIR="$root/memories/global"
-  sh_out="$(bash "$root/inject-global-memory.sh")"
-  mjs_out="$(node "$root/inject-global-memory.mjs")"
+  # --all: every part. Per-part identity is asserted after the whole-output diff.
+  sh_out="$(bash "$root/inject-global-memory.sh" --all)"
+  mjs_out="$(node "$root/inject-global-memory.mjs" --all)"
   sh_n="$(printf '%s\n' "$sh_out" | grep -c '^- ')"
   mjs_n="$(printf '%s\n' "$mjs_out" | grep -c '^- ')"
   if [ "$sh_out" != "$mjs_out" ]; then
@@ -43,6 +54,11 @@ if command -v node >/dev/null 2>&1; then
   else
     echo "  ok: both runtimes emit identical output ($sh_n entries)"
   fi
+  for p in 1 2 3 4 5 6 7 8 9; do
+    if [ "$(bash "$root/inject-global-memory.sh" --part=$p | od -c)" != "$(node "$root/inject-global-memory.mjs" --part=$p | od -c)" ]; then
+      echo "FAIL: part $p differs between the bash and node runtimes"; fail=1
+    fi
+  done
 else
   echo "  SKIP: node not on PATH — output parity unchecked (budget parity still asserted)"
 fi

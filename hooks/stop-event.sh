@@ -75,13 +75,31 @@ find "$STATE_DIR" -name '*.bg' -mtime +7 -delete 2>/dev/null || true
 #
 # Fails OPEN, matching notification-event.sh: an unreadable or absent count rings
 # rather than staying silent, because a wrong guess must not kill a real alert.
+#
+#   3. (2026-11-14, the user: "the chime should play if the session is done and
+#      there's nothing left for claude to do i.e. claude did not handoff this
+#      session to another.") It rings when the SESSION IS DONE: no own work still
+#      running, last end-state not RUNNING or HANDED OFF, no scheduled wake-up --
+#      decided by hooks/lib/session-is-done.mjs. A finished report, a question and
+#      a BLOCKED turn all ring. Only when the message cannot be read does the old
+#      background-task mute decide. (This supersedes the same morning's "ring only
+#      when the turn asks her something", which silenced finished reports.)
 if [ -f "$HOME/.claude/.enable-response-ready-notif" ]; then
+  WAITS=2
+  if [ -n "$NODE" ]; then
+    printf '%s' "$IN" | "$NODE" "$(dirname "$0")/lib/session-is-done.mjs" 2>/dev/null
+    WAITS=$?
+  fi
   RUNNING=0
   if [ -n "$SID" ] && [ -f "$STATE_DIR/$SID.bg" ]; then
     RUNNING=$(tr -d '[:space:]' < "$STATE_DIR/$SID.bg" 2>/dev/null)
     case "$RUNNING" in ''|*[!0-9]*) RUNNING=0 ;; esac   # unparseable -> ring
   fi
-  if [ "$RUNNING" -gt 0 ]; then
+  if [ "$WAITS" = 1 ]; then
+    printf '%s {"hook_event_name":"StopBellSuppressed","session_id":"%s","reason":"session-not-done"}\n' \
+      "$(date +%FT%T)" "$SID" >> "$HOME/.claude/hook-events.log"
+    [ -n "${CLAUDE_NOTIF_DEBUG:-}" ] && echo "SUPPRESS-STOP (session not done)"
+  elif [ "$WAITS" != 0 ] && [ "$RUNNING" -gt 0 ]; then
     printf '%s {"hook_event_name":"StopBellSuppressed","session_id":"%s","running_bg_tasks":%s}\n' \
       "$(date +%FT%T)" "$SID" "$RUNNING" >> "$HOME/.claude/hook-events.log"
   elif [ -n "${CLAUDE_NOTIF_DEBUG:-}" ]; then

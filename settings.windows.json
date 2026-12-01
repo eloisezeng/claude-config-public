@@ -26,6 +26,46 @@
             "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:/Program Files/nodejs/node.exe' ($env:USERPROFILE + '/dotfiles/claude/inject-global-memory.mjs')\""
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:/Program Files/nodejs/node.exe' ($env:USERPROFILE + '/dotfiles/claude/inject-global-memory.mjs') --part=2\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:/Program Files/nodejs/node.exe' ($env:USERPROFILE + '/dotfiles/claude/inject-global-memory.mjs') --part=3\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:/Program Files/nodejs/node.exe' ($env:USERPROFILE + '/dotfiles/claude/inject-global-memory.mjs') --part=4\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:/Program Files/nodejs/node.exe' ($env:USERPROFILE + '/dotfiles/claude/inject-global-memory.mjs') --part=5\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:/Program Files/nodejs/node.exe' ($env:USERPROFILE + '/dotfiles/claude/inject-global-memory.mjs') --part=6\""
+          }
+        ]
       }
     ],
     "PostToolUse": [],

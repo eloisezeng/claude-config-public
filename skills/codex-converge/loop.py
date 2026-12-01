@@ -170,20 +170,69 @@ def node_test_counts(out: str) -> dict[str, int] | None:
     return counts
 
 
+#: pytest's end-of-run summary, anchored on its STRUCTURE and never on a verdict word.
+#:
+#: Every completed pytest run ends its summary with the wall time (`in 0.24s`), optionally inside a
+#: banner of `=` when `-q` is not passed. Anchoring there, on the LAST non-empty line, is what keeps
+#: a TEST's own printed output from being read as the summary: error handling is written in the
+#: verdict's own vocabulary, so a rule matching `passed` anywhere would match a test that prints
+#: the word, and a run's own last line cannot be anything but its summary.
+PYTEST_SUMMARY_RE = re.compile(r'\bin \d+(?:\.\d+)?s(?:\s*=+)?\s*$')
+PYTEST_COUNT_RE = re.compile(r'(\d+)\s+(passed|failed|error|errors|xpassed|xfailed)\b')
+
+
+def pytest_counts(out: str) -> dict[str, int] | None:
+    """pytest's end-of-run counters, or None when `out` holds none.
+
+    The third supported runner.  pytest prints no `Tests ...` line and no per-counter block: it
+    prints one summary line, `29 passed in 0.24s`, or `7 failed, 22 passed in 1.18s`.  A parser
+    that knows only vitest and `node --test` reads that as NO SUMMARY, `tests_ran` returns 0, and
+    the run is refused as `BASELINE NOT GREEN: the suite executed ZERO tests` while quoting the
+    twenty-nine passing tests in its own output — measured 2026-11-19 against this repository's
+    `analyzer/` suite.  That is the same fail-closed shape the two classes above left behind, and
+    it is survivable and useless: a harness that cannot see a pass cannot verify a mutant at all,
+    so Python tracks could arm no mutation evidence.
+
+    `error` counts as a failure, because a collection error is a run that did not happen; `xfailed`
+    and `xpassed` count as executed, because they ran.  `skipped` deliberately does not, for the
+    same reason it does not on vitest: a filter matching nothing reports its tests as skipped and
+    exits 0, and that must never read as a green run or a surviving mutant.
+    """
+    for line in reversed(_plain_lines(out)):
+        if not line:
+            continue
+        # Only the LAST non-empty line may be the summary; anything else means this is not the
+        # tail of a completed pytest run, and guessing from an interior line is how a test's own
+        # output gets read as a verdict.
+        if not PYTEST_SUMMARY_RE.search(line):
+            return None
+        if 'no tests ran' in line:
+            return {'pass': 0, 'fail': 0}
+        found = PYTEST_COUNT_RE.findall(line)
+        if not found:
+            return None
+        counts = {'pass': 0, 'fail': 0}
+        for number, word in found:
+            key = 'fail' if word.startswith(('failed', 'error')) else 'pass'
+            counts[key] += int(number)
+        return counts
+    return None
+
+
 def tests_ran(out: str) -> int:
-    """How many tests actually EXECUTED, on either supported runner.
+    """How many tests actually EXECUTED, on any supported runner.
 
     Skipped tests do not count: a `-t` filter that matches nothing reports them as
     skipped and exits 0, and that must not be readable as a surviving mutant or a green
     run.  Returns 0 when no summary is present at all (no run happened).
 
     Reads vitest's single `Tests ...` summary line first, then `node --test`'s
-    per-counter block; see `node_test_counts`.
+    per-counter block, then pytest's own summary; see `node_test_counts` and `pytest_counts`.
     """
     line = next((ln for ln in _plain_lines(out) if ln.startswith('Tests ')), None)
     if line is not None:
         return sum(int(n) for n in re.findall(r'(\d+)\s+(?:passed|failed)', line))
-    counts = node_test_counts(out)
+    counts = node_test_counts(out) or pytest_counts(out)
     if counts is None:
         return 0
     return counts['pass'] + counts['fail']
@@ -3248,6 +3297,25 @@ def cmd_run(args) -> int:
             cmd = shlex.split(args.vitest_bin) + ['related', '--run'] + picked
     if not cmd:
         return die('no command given (after --)')
+    # A review launched WITHOUT `--out` loses four things silently: the start event's `out`,
+    # which is the only field `unledgered_verdicts` reads, so the verdict reads as ABSENT and
+    # `converge` refuses over it; the same-name collision check; the tree-moved quarantine; and
+    # the kept copy under `verdicts/`. Measured 2026-11-27 on arc `your-extension-project-formats-r1`: one lens
+    # launched through `run --kind review` with the verdict path in its COMMAND but no `--out`
+    # closed its round and then reported its own verdict unledgered, and a closed round cannot
+    # take the row retrospectively. The path is almost always right there in the command, so
+    # derive it rather than refuse: deriving is strictly better than today for every caller and
+    # can refuse nobody. It is announced, because a derived value a caller did not type is one
+    # they must be able to see.
+    if args.kind == 'review' and not args.out:
+        named = [a for a in cmd if str(a).endswith('.verdict.json')]
+        if len(named) == 1:
+            args.out = named[0]
+            print(f'loop.py: --out was not given; derived it from the command as {args.out}')
+        else:
+            print('loop.py: WARNING: this review has no --out and its command names '
+                  f'{len(named)} verdict paths, so its verdict will read as UNLEDGERED and '
+                  '`converge` will refuse over it. Pass --out <verdict path>.', file=sys.stderr)
     cpu = cpu_class(args.kind, cmd, args.cpu)
     if needs_checkpoint(args.kind, cpu, checkpoint):
         return die(f'a WIDE vitest run ({shlex.join(cmd)}) needs --checkpoint "<why the whole suite, here>" — '

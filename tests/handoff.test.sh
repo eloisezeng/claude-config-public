@@ -295,6 +295,9 @@ export CLAUDE_BIN="$tmp/bin/claude"
 export CLAUDE_PROJECTS_DIR="$tmp/projects"
 export CLAUDE_HANDOFF_LOG="$tmp/events.log"
 export CLAUDE_HANDOFF_NOTIFY_DEBUG=1
+# The desktop banner is opt-in (2026-11-14). Every case below that drives the REAL sink is about
+# delivery and retry, so the suite opts in through a sentinel of its own; BB-OFF pins the default.
+export CLAUDE_HANDOFF_NOTIF_SENTINEL="$tmp/enable-handoff-notif"; : > "$CLAUDE_HANDOFF_NOTIF_SENTINEL"
 # Arming a real poll loop per dispatch would leave stray background processes
 # behind for hours; cases K and R cover arming and expiry explicitly.
 export CLAUDE_HANDOFF_ARM=0
@@ -1578,6 +1581,15 @@ for bos in Darwin Linux; do
   assert_rec "$BREC" "alerted_finished=1" "BB/$bos"           # marked only AFTER success
 done
 uname -s > "$SHIM_UNAME"
+# BB-OFF. without the opt-in sentinel the sink is NEVER invoked, yet the alert is
+# recorded as told (logged, marked) so the watcher does not retry it every poll.
+grep -v '^alerted_finished=1$' "$BREC" > "$BREC.t" && mv "$BREC.t" "$BREC"
+: > "$SHIM_NOTIFY_ARGS"; : > "$SHIM_NOTIFY_FAIL"
+env CLAUDE_HANDOFF_NOTIFY_DEBUG= CLAUDE_HANDOFF_NOTIF_SENTINEL="$tmp/absent-sentinel" PATH="$tmp/nbin:$PATH" \
+  bash "$SCRIPT" --watch-once "$BREC" >/dev/null 2>&1
+[ -s "$SHIM_NOTIFY_ARGS" ] && { echo "FAIL[BB-OFF]: the sink ran with the opt-in sentinel absent -- got: $(cat "$SHIM_NOTIFY_ARGS")"; fail=1; }
+assert_rec "$BREC" "alerted_finished=1" "BB-OFF"
+rm -f "$SHIM_NOTIFY_FAIL"
 live_json "running"
 
 # ---- BC. an undelivered re-arm notice is retried BY THE WATCHER ------------
@@ -3188,11 +3200,15 @@ CS_UNTAGGED="$(cs_q UNTAGGED)"
 #    fail-CLOSED like the mkdir/ln they guard: a lane key collision or a
 #    non-link occupant refuses the launch rather than silently repointing or
 #    burying another dispatch's registration).
-assert_eq "$(cs_q total)" "77" CS
+#    77 -> 78 and d 21 -> 22 on 2026-11-14: notify()'s opt-in sentinel filetest
+#    (the desktop banner became opt-in). `d` -- a home-config filetest a hung
+#    filesystem would block -- and it errs QUIET, since the log line written just
+#    before it is the durable record of the alert.
+assert_eq "$(cs_q total)" "78" CS
 assert_eq "$(cs_q a)" "37" CS
 assert_eq "$(cs_q b)" "15" CS
 assert_eq "$(cs_q c)" "4"  CS
-assert_eq "$(cs_q d)" "21" CS
+assert_eq "$(cs_q d)" "22" CS
 
 # 3. `a` IS CHECKED, NOT BELIEVED. `a` claims the site runs inside
 #    timed_to_file's deadline-killed child, which is decidable from the call
@@ -6382,16 +6398,16 @@ dy_chan()   { dy_sites "$1" | cut -d'|' -f1 | tr ',' '\n' | grep -c "^$2\$" | tr
 # message must read the SAME counts as the baseline. That is a RELATIONSHIP, not a
 # coincidence, and arithmetic is the only form of it a half-landed bump cannot
 # survive -- control 1 adds exactly one die site, so it says so.
-DY_SITES_N=161
-DY_DIE_N=115
+DY_SITES_N=165
+DY_DIE_N=117
 assert_eq "$(dy_sites "$SCRIPT" | grep -c . | tr -d ' ')" "$DY_SITES_N" DY
-for _dyc in "die:$DY_DIE_N" alert_once:22 prelaunch_die:6 notify:8 stderr:4 msgvar:6; do
+for _dyc in "die:$DY_DIE_N" alert_once:22 prelaunch_die:6 notify:8 stderr:6 msgvar:6; do
   assert_eq "$(dy_chan "$SCRIPT" "${_dyc%%:*}")" "${_dyc##*:}" "DY ${_dyc%%:*}"
 done
 # every emitted row must carry all three fields and a real source line: a row
 # whose third field is empty or a comment would be a census counting itself.
 assert_eq "$(dy_sites "$SCRIPT" | awk -F'|' 'NF < 3 || $3 == "" || $3 ~ /^#/' | grep -c . | tr -d ' ')" "0" DY
-assert_eq "$(dy_digest "$SCRIPT")" "c4b6d68f955a367ebdfd152d63bbf75f632d56e8bfe73dc5d888ef8633c46d7d" DY
+assert_eq "$(dy_digest "$SCRIPT")" "78b65ae99e4366b40afcc39170dc01563f85b2d7a0ec3b7a2391e0f0b32ba6f8" DY
 # Four controls, each the surviving mutant of a review round, whole-file.
 # 1. micro-review 8's: a new degraded probe whose refusal names a mount nothing
 #    observed -- the exact shape DU, DW and DX all stayed green on.
@@ -7936,7 +7952,8 @@ for sl9c in "closed" "closed-completed" "completed" "cancelled" "canceled" "supe
   assert_eq "$(sl9 "$sl9c")" "closed" "SL-9 [$sl9c]"
 done
 for sl9o in "open" "" "blocked-on-user" "in-progress" "needs-review" "completing" \
-            "closedish" "open — waiting on a decision"; do
+            "closedish" "open — waiting on a decision" \
+            "decided" "decided — the answer is in docs/design-decisions.md"; do
   assert_eq "$(sl9 "$sl9o")" "open" "SL-9 [$sl9o]"
 done
 # ...and it is written down ONCE. A second copy of the token list is the drift
@@ -7944,9 +7961,34 @@ done
 # --exclude the suites: this file CONTAINS the pattern it searches for, so
 # without it the census counts itself and reads 2 for a rule written once --
 # `a-probe-is-part-of-the-population-it-measures`.
-SL9_N="$(grep -rl 'LANE_CLOSED_FIRST_TOKENS=' "$(cd "$(dirname "$SCRIPT")/.." && pwd -P)" \
-         --include='*.sh' --exclude='*.test.sh' 2>/dev/null | grep -c . | tr -d ' ')"
-assert_eq "$SL9_N" "1" SL-9
+#
+# The census comes from `git ls-files`, NOT a walk of the repo root. This repo
+# nests sibling sessions' worktrees under .claude/worktrees/, and each is a full
+# copy carrying its own hooks/lib/lane-status.sh -- so a walk counts one extra hit
+# per live worktree and SL-9 then fails with a number that names no cause, blaming
+# whatever change happened to be in flight. Measured 2026-11-18: one worktree
+# present, the walk read 2 for a rule written exactly once. git's index lists only
+# THIS checkout's tracked files, which is the population the claim is about.
+SL9_ROOT="$(cd "$(dirname "$SCRIPT")/.." && pwd -P)"
+SL9_FILES="$( ( cd "$SL9_ROOT" && git ls-files -z -- '*.sh' 2>/dev/null ) | tr -d '\0' | grep -c . | tr -d ' ')"
+if [ "$SL9_FILES" = 0 ]; then
+  # Fail CLOSED and name the cause: an empty population would otherwise make the
+  # count 0 and read as a DIFFERENT defect than "the census could not run".
+  echo "FAIL[SL-9]: git ls-files listed no .sh files under $SL9_ROOT, so the census could not run"
+  fail=1
+else
+  SL9_N="$( ( cd "$SL9_ROOT" && git ls-files -z -- '*.sh' 2>/dev/null \
+             | xargs -0 grep -l 'LANE_CLOSED_FIRST_TOKENS=' 2>/dev/null ) \
+           | grep -v '\.test\.sh$' | grep -c . | tr -d ' ')"
+  assert_eq "$SL9_N" "1" SL-9
+  # ...and so does the OTHER status value this library names. A constant that
+  # has to agree across files earns the same census as the first one; writing
+  # the census for one of two is how the second copy gets in unnoticed.
+  SL9_D="$( ( cd "$SL9_ROOT" && git ls-files -z -- '*.sh' 2>/dev/null \
+             | xargs -0 grep -l 'LANE_DECIDED_FIRST_TOKEN=' 2>/dev/null ) \
+           | grep -v '\.test\.sh$' | grep -c . | tr -d ' ')"
+  assert_eq "$SL9_D" "1" "SL-9 decided"
+fi
 
 
 # ---- SL-10. a COPY of this hook, away from its lib, still works -------------
@@ -8068,9 +8110,439 @@ assert_eq "$(sl13 "$SL13" "$(printf 'completed\nlane: forged')")" "rc=1" "SL-13 
 assert_eq "$(cat "$SL13")" "$SL13_B" "SL-13 one line"
 assert_eq "$(ls "$tmp" | grep -c '^sl13\.md\.status\.')" "0" "SL-13 no temporaries left"
 
+# ---- SL-13b. the predicate and the writer are ONE program, swept by shape ----
+# The close chooses which file to write with this predicate, so a file it calls
+# a lane file that the writer then refuses turns every close of a bare handoff
+# into a refusal (measured: the first version of SL-14's fix did exactly that).
+# The reverse direction is as bad: a file the predicate refuses and the writer
+# would have written is skipped in silence, and the lane then reads open in its
+# own file while its record says closed -- the misreport this library exists to
+# remove. Both directions happened once the two were two programs, inside a day
+# (measured 2026-11-17, each exact): `---\nstatus: open\nlane: x\n---` gave
+# predicate 0 and writer 1, because the writer stopped reading fields at the
+# first `status:` line and never saw the `lane:` line under it -- a lane
+# dispatched from such a file could never be closed, at any number of re-runs.
+# A file whose closing `---` begins past byte 65,536 gave predicate 1 and
+# writer 0, the predicate having had a private window the writer did not. An
+# unterminated front matter carrying a status gave predicate 1 and writer 0 as
+# well, and there the WRITER was right: `lane_file_read` reads that file's
+# fields and the listing shows it as open work, so refusing to write it would
+# leave it open in front of every session. Each case below therefore pins the
+# two answers EQUAL, and for an accepted shape pins the status the listing's
+# own reader gives back afterwards -- parity alone would also be satisfied by
+# two functions that both do nothing.
+# $1=shape  $2=the status lane_status_shown gives after the write, or '-' when
+# the shape must be REFUSED by both and left byte-identical.
+sl13b_case() {
+  printf -- "$1" > "$SL13"
+  sl13b_tag="SL-13b $(printf '%s' "$1" | cut -c1-34)"
+  sl13b_before="$(cat "$SL13")"
+  sl13b_pred="$( ( . "$SL9_LIB"; lane_file_is_lane_file "$SL13" && echo yes || echo no ) )"
+  sl13b_wrote="$( ( . "$SL9_LIB"; lane_file_set_status "$SL13" 'completed — a note' && echo yes || echo no ) )"
+  assert_eq "$sl13b_pred" "$sl13b_wrote" "$sl13b_tag parity"
+  if [ "$2" = "-" ]; then
+    assert_eq "$sl13b_pred" "no" "$sl13b_tag refused"
+    assert_eq "$(cat "$SL13")" "$sl13b_before" "$sl13b_tag left byte-identical"
+  else
+    assert_eq "$sl13b_pred" "yes" "$sl13b_tag accepted"
+    assert_eq "$( ( . "$SL9_LIB"; lane_file_read "$SL13" 262144; lane_status_shown ) )" "$2" "$sl13b_tag read back"
+  fi
+}
+sl13b_case '---\nlane: x\nstatus: open\n---\nbody\n'                               completed
+sl13b_case '---\nstatus: open\nlane: x\n---\nbody\n'                               completed
+sl13b_case '---\nlane: x\nstatus: open\nstatus: second\n---\nbody\n'               completed
+sl13b_case '---\nstatus: open\nstatus: second\nlane: x\n---\nbody\n'               completed
+sl13b_case '---\nlane: x\nstatus: open\n'                                          completed
+sl13b_case '---\nlane: x\nstate: open\n---\n'                                      completed
+sl13b_case '\n---\nlane: x\n---\n'                                                 completed
+sl13b_case 'no front matter\nstatus: open\n'                                       -
+sl13b_case '---\nobjective: a front matter with no lane\nstatus: open\n---\n'      -
+sl13b_case '---\nlane: x\nnever closed\n'                                          -
+# An UNFENCED front matter -- a file that opens straight into `key:` lines -- is
+# read by `lane_file_read` and listed as open work, so the writer accepts it too
+# and writes the fence in. Until 2026-11-19 the first row below was pinned as
+# REFUSED, which was the defect: such a lane's close recorded its disposition
+# and left the file saying open (10 of 226 lane files were this shape, 6 open).
+# The run must still carry the `lane:` line: a note opening with a `Note:` line,
+# or a lane line below the run, is refused as before.
+sl13b_case 'lane: x\nstatus: open\n'                                               completed
+sl13b_case 'lane: x\nstatus: open\n\n# body\n'                                     completed
+sl13b_case 'status: open\nlane: x\nbody\n'                                         completed
+sl13b_case 'lane: x\nstatus: open\n---\nbody\n'                                    completed
+sl13b_case 'lane: x\npointer: /p\n'                                                completed
+sl13b_case 'Note: a\nstatus: open\n'                                               -
+sl13b_case 'status: open\n\nlane: x\n'                                             -
+# ...and the bytes it leaves: one fence on each side of the run, the body kept,
+# and a closing `---` the file already had used as the fence, never doubled.
+printf -- 'lane: x\nstatus: open\n\n# body\nstatus: in the body\n' > "$SL13"
+( . "$SL9_LIB"; lane_file_set_status "$SL13" 'completed — a note' ) || { echo "FAIL[SL-13b]: the writer refused an unfenced front matter"; fail=1; }
+assert_eq "$(cat "$SL13")" "$(printf -- '---\nlane: x\nstatus: completed — a note\n---\n\n# body\nstatus: in the body')" "SL-13b unfenced gets both fences"
+printf -- 'lane: x\nstatus: open\n---\nbody\n' > "$SL13"
+( . "$SL9_LIB"; lane_file_set_status "$SL13" 'completed' ) || { echo "FAIL[SL-13b]: the writer refused a front matter with only its closing fence"; fail=1; }
+assert_eq "$(cat "$SL13")" "$(printf -- '---\nlane: x\nstatus: completed\n---\nbody')" "SL-13b a closing-only fence is not doubled"
+# ...and the duplicate is DROPPED rather than left below the line that was
+# written, which is what made the reader give back the OTHER value. The body's
+# own `status:` line, outside the front matter, is untouched.
+printf -- '---\nlane: x\nstatus: open\nstatus: second\n---\nbody\nstatus: in the body\n' > "$SL13"
+( . "$SL9_LIB"; lane_file_set_status "$SL13" 'completed — a note' ) || { echo "FAIL[SL-13b]: the writer refused a front matter with two status lines"; fail=1; }
+assert_eq "$(cat "$SL13")" "$(printf -- '---\nlane: x\nstatus: completed — a note\n---\nbody\nstatus: in the body')" "SL-13b the duplicate status line is dropped"
+# ...and the boundary that made the two disagree, on both sides of it and ON it.
+# The front matter's closing `---` is placed so that it STARTS at byte 65,535,
+# 65,536 and 65,537 -- the predicate's old private window was exactly 65,536
+# bytes, so the middle row is the first byte offset at which it could not see
+# the delimiter. The offset is asserted from the file, not assumed: the fixture
+# whose padding is off by one would otherwise test the same side twice.
+sl13b_at() { # $1=byte offset at which the closing `---` starts
+  sl13b_head='---
+lane: x
+status: open
+'
+  printf '%s' "$sl13b_head" > "$SL13"
+  awk -v n="$(( $1 - ${#sl13b_head} - 1 ))" 'BEGIN { s = sprintf("%*s", n, ""); gsub(/ /, "p", s); print s }' >> "$SL13"
+  assert_eq "$(wc -c < "$SL13" | tr -d ' ')" "$1" "SL-13b padding lands the delimiter at byte $1"
+  printf -- '---\nbody\n' >> "$SL13"
+  sl13b_before="$(cat "$SL13")"
+  sl13b_pred="$( ( . "$SL9_LIB"; lane_file_is_lane_file "$SL13" && echo yes || echo no ) )"
+  sl13b_wrote="$( ( . "$SL9_LIB"; lane_file_set_status "$SL13" 'completed — a note' && echo yes || echo no ) )"
+  assert_eq "$sl13b_pred" "$sl13b_wrote" "SL-13b delimiter at $1 parity"
+  assert_eq "$sl13b_pred" "yes" "SL-13b delimiter at $1 accepted"
+  assert_eq "$( ( . "$SL9_LIB"; lane_file_read "$SL13" 262144; lane_status_shown ) )" "completed" "SL-13b delimiter at $1 read back"
+  # nothing but the status line moved: the third line is the new status, the
+  # padding is still one line, and the body below the front matter survived
+  assert_eq "$(sed -n '3p' "$SL13")" "status: completed — a note" "SL-13b delimiter at $1 rewrote the status line"
+  assert_eq "$(tail -2 "$SL13")" "$(printf -- '---\nbody')" "SL-13b delimiter at $1 kept the body"
+  assert_eq "$(wc -l < "$SL13" | tr -d ' ')" "$(printf '%s\n' "$sl13b_before" | wc -l | tr -d ' ')" "SL-13b delimiter at $1 added no lines"
+}
+sl13b_at 65535
+sl13b_at 65536
+sl13b_at 65537
+rm -f "$SL13"
+
+# ---- SL-14. a lane dispatched FROM its own lane file is closed in that file --
+# The production shape, which SL-12's fixture never builds: a lane file
+# lanes/<name>.md says `lane: <name>`, it is dispatched as the handoff, and the
+# dispatcher's key is lane_key(<resolved path>) = <name, cut to 48>-<8 hex>.
+# The close used to demand that the file's `lane:` line EQUAL that key, which it
+# never does, so it skipped the file in silence and the lane went on reading
+# open (measured 2026-11-18: 16 of 17 dispatch records on the machine had a
+# suffixed key, 9 lane files closed in their record and open in their file).
+# The file the record names is this lane's file by the dispatcher's own
+# identity -- its key IS lane_key of that path -- so that is what is compared.
+SL14_SHORT="sl14-short"
+SL14_LONG="sl14-a-lane-name-long-enough-that-lane-key-cuts-it-before-the-suffix"
+for sl14_name in "$SL14_SHORT" "$SL14_LONG"; do
+  sl14_f="$CLAUDE_OPS_DIR/lanes/$sl14_name.md"
+  printf -- '---\nlane: %s\nstatus: open\npointer: %s\n---\n\ndone-check: true\n\nDo %s.\n' \
+    "$sl14_name" "$SL_A/sub/progress.md" "$sl14_name" > "$sl14_f"
+  rm -f "$sl14_f.dispatch" "$sl14_f.dispatch".* 2>/dev/null
+  live_json "running" "$SL_A/sub"
+  bash "$SCRIPT" "$sl14_f" "lane $sl14_name" --cwd "$SL_A/sub" >/dev/null 2>&1
+  sl14_key="$(sed -n 's/^lane=//p' "$sl14_f.dispatch" 2>/dev/null | tail -1)"
+  [ -n "$sl14_key" ] || { echo "FAIL[SL-14]: the fixture dispatch of $sl14_name registered no lane, so this case asserts nothing"; fail=1; continue; }
+  # the shape this case exists for: the key is NOT the file's own lane: value
+  [ "$sl14_key" != "$sl14_name" ] || { echo "FAIL[SL-14]: the key equals the file's lane: line, so this fixture is SL-12's shape and proves nothing new"; fail=1; }
+  # the dispatch recorded the file's OWN `lane:` value, which is the identity
+  # SL-14c needs -- and this case is its POSITIVE side: the close below writes
+  # the file BECAUSE the recorded value and the file's current one still agree
+  assert_eq "$(sed -n 's/^lane_file_key=//p' "$sl14_f.dispatch" | tail -1)" "lane:$sl14_name" "SL-14 $sl14_name records the file's own lane:"
+  # a bystander at the name-guessed second candidate that says it is another
+  # lane: it must be left byte-identical, and the close must SAY it left it
+  sl14_by="$CLAUDE_OPS_DIR/lanes/$sl14_key.md"
+  printf -- '---\nlane: sl14-someone-else\nstatus: open\n---\n\nbody\n' > "$sl14_by"
+  sl14_by_before="$(cat "$sl14_by")"
+  live_json "running" "$SL_A/sub"
+  out="$(bash "$SCRIPT" --close "$sl14_key" completed --lesson='wrote a-seat-closing-its-slice-can-strand-the-whole-arc' 2>&1)"; code=$?
+  assert_eq "$code" "0" "SL-14 $sl14_name"
+  assert_eq "$(sed -n 's/^status: //p' "$sl14_f")" "completed — closed $(date +%Y-%m-%d) by handoff.sh --close" "SL-14 $sl14_name"
+  assert_eq "$(cat "$sl14_by")" "$sl14_by_before" "SL-14 $sl14_name bystander"
+  assert_contains "left $sl14_by as it was: its lane: line says sl14-someone-else" "$out" "SL-14 $sl14_name"
+  rm -f "$sl14_f" "$sl14_f.dispatch" "$sl14_f.dispatch".* "$sl14_by" 2>/dev/null
+done
+
+# ---- SL-14b. a record that NAMES another lane's file does not close it -------
+# Candidate 1 is the file the record's `handoff=` line names, and the record
+# reader takes the LAST such line, so one appended line repoints it at any file
+# on the machine. The guard that refuses it -- lane_key of that path has to
+# reproduce the key being closed -- had no negative test at all, so deleting it
+# left every case green (Codex review of 6092eb8..4df3a0d, finding 4).
+SL14B_MINE="$CLAUDE_OPS_DIR/lanes/sl14b-mine.md"
+SL14B_OTHER="$CLAUDE_OPS_DIR/lanes/sl14b-other.md"
+printf -- '---\nlane: sl14b-mine\nstatus: open\npointer: %s\n---\n\ndone-check: true\n\nDo sl14b.\n' "$SL_A/sub/progress.md" > "$SL14B_MINE"
+printf -- '---\nlane: sl14b-other\nstatus: open\n---\n\nbody\n' > "$SL14B_OTHER"
+SL14B_OTHER_BEFORE="$(cat "$SL14B_OTHER")"
+rm -f "$SL14B_MINE.dispatch" "$SL14B_MINE.dispatch".* 2>/dev/null
+live_json "running" "$SL_A/sub"
+bash "$SCRIPT" "$SL14B_MINE" "lane sl14b" --cwd "$SL_A/sub" >/dev/null 2>&1
+SL14B_KEY="$(sed -n 's/^lane=//p' "$SL14B_MINE.dispatch" 2>/dev/null | tail -1)"
+[ -n "$SL14B_KEY" ] || { echo "FAIL[SL-14b]: the fixture dispatch registered no lane, so this case asserts nothing"; fail=1; }
+printf 'handoff=%s\n' "$SL14B_OTHER" >> "$SL14B_MINE.dispatch"
+live_json "running" "$SL_A/sub"
+out="$(bash "$SCRIPT" --close "$SL14B_KEY" cancelled --lesson='wrote a-seat-closing-its-slice-can-strand-the-whole-arc' 2>&1)"; code=$?
+assert_eq "$code" "0" SL-14b
+assert_eq "$(cat "$SL14B_OTHER")" "$SL14B_OTHER_BEFORE" "SL-14b the named file is byte-identical"
+assert_contains "left $SL14B_OTHER as it was: the record names it, but its path gives lane key" "$out" SL-14b
+assert_contains ", not $SL14B_KEY" "$out" SL-14b
+# ...and the shape only the PATH key can refuse: a TWIN carrying the same
+# `lane:` line as the dispatched file, which an archived or copied lane file
+# ordinarily does. The recorded front-matter identity matches it, so deleting
+# the path guard would close a file belonging to a lane nobody disposed of --
+# this sub-case is what makes that mutation red on the FILE rather than only on
+# the wording of the refusal.
+SL14B_TWIN="$CLAUDE_OPS_DIR/lanes/sl14b-twin.md"
+printf -- '---\nlane: sl14b-mine\nstatus: open\n---\n\nan archived copy of the same lane\n' > "$SL14B_TWIN"
+SL14B_TWIN_BEFORE="$(cat "$SL14B_TWIN")"
+SL14B_KEY2="$(SL_DISPATCH sl14b2 "$SL_A/sub")"
+[ -n "$SL14B_KEY2" ] || { echo "FAIL[SL-14b]: the twin fixture dispatch registered no lane, so this sub-case asserts nothing"; fail=1; }
+printf 'lane_file_key=lane:%s\nhandoff=%s\n' 'sl14b-mine' "$SL14B_TWIN" >> "$SL_A/sub/HANDOFF-sl14b2.md.dispatch"
+live_json "running" "$SL_A/sub"
+out="$(bash "$SCRIPT" --close "$SL14B_KEY2" cancelled --lesson='wrote a-seat-closing-its-slice-can-strand-the-whole-arc' 2>&1)"; code=$?
+assert_eq "$code" "0" "SL-14b twin"
+assert_eq "$(cat "$SL14B_TWIN")" "$SL14B_TWIN_BEFORE" "SL-14b the twin is byte-identical although its lane: line matches"
+assert_contains "left $SL14B_TWIN as it was: the record names it, but its path gives lane key" "$out" "SL-14b twin"
+rm -f "$SL14B_TWIN" "$SL_A/sub/HANDOFF-sl14b2.md" "$SL_A/sub/HANDOFF-sl14b2.md.dispatch" "$SL_A/sub/HANDOFF-sl14b2.md.dispatch".* 2>/dev/null
+rm -f "$SL14B_MINE" "$SL14B_MINE.dispatch" "$SL14B_MINE.dispatch".* "$SL14B_OTHER" 2>/dev/null
+
+# ---- SL-14c. a DIFFERENT lane file at the dispatched path is not closed ------
+# A PATH IS NOT A FILE. Candidate 1's path identity is satisfied by whatever
+# file occupies that path, so replacing it while the dispatch is open -- an
+# ordinary thing for a hand-kept ledger -- made the close stamp a disposition
+# onto the REPLACEMENT lane's file and hide unrelated open work (Codex review,
+# finding 2). The dispatch records the file's own `lane:` value and the close
+# requires it to still match; SL-14 above is the same guard passing.
+SL14C_F="$CLAUDE_OPS_DIR/lanes/sl14c-mine.md"
+printf -- '---\nlane: sl14c-mine\nstatus: open\npointer: %s\n---\n\ndone-check: true\n\nDo sl14c.\n' "$SL_A/sub/progress.md" > "$SL14C_F"
+rm -f "$SL14C_F.dispatch" "$SL14C_F.dispatch".* 2>/dev/null
+live_json "running" "$SL_A/sub"
+bash "$SCRIPT" "$SL14C_F" "lane sl14c" --cwd "$SL_A/sub" >/dev/null 2>&1
+SL14C_KEY="$(sed -n 's/^lane=//p' "$SL14C_F.dispatch" 2>/dev/null | tail -1)"
+[ -n "$SL14C_KEY" ] || { echo "FAIL[SL-14c]: the fixture dispatch registered no lane, so this case asserts nothing"; fail=1; }
+assert_eq "$(sed -n 's/^lane_file_key=//p' "$SL14C_F.dispatch" | tail -1)" "lane:sl14c-mine" "SL-14c the dispatch recorded the file's own lane:"
+# the close names the path the RECORD holds, which the dispatcher resolved (on
+# this platform that is the /private form of the suite's temporary directory),
+# so the expectation is read from the record rather than rebuilt by hand
+SL14C_REC_F="$(sed -n 's/^handoff=//p' "$SL14C_F.dispatch" | tail -1)"
+[ -n "$SL14C_REC_F" ] || { echo "FAIL[SL-14c]: the fixture dispatch recorded no handoff= path"; fail=1; }
+printf -- '---\nlane: sl14c-replacement\nstatus: open\n---\n\nbody\n' > "$SL14C_F"
+SL14C_BEFORE="$(cat "$SL14C_F")"
+live_json "running" "$SL_A/sub"
+out="$(bash "$SCRIPT" --close "$SL14C_KEY" cancelled --lesson='wrote a-seat-closing-its-slice-can-strand-the-whole-arc' 2>&1)"; code=$?
+assert_eq "$code" "0" SL-14c
+assert_eq "$(cat "$SL14C_F")" "$SL14C_BEFORE" "SL-14c the replacement lane file is byte-identical"
+assert_contains "left $SL14C_REC_F as it was: the record names it, but its lane: line says sl14c-replacement where the dispatch recorded sl14c-mine" "$out" SL-14c
+rm -f "$SL14C_F" "$SL14C_F.dispatch" "$SL14C_F.dispatch".* 2>/dev/null
+
+# ---- SL-14d. ...and a path that held NO lane file at dispatch, replaced -----
+# The same substitution from the other side: a bare handoff with no front
+# matter is dispatched, and a lane file takes its path before the close. There
+# is no recorded `lane:` value to compare because the file had none, so the
+# dispatch records the one word `none` rather than an empty value -- the record
+# reader cannot tell an ABSENT key from one holding an empty string, and a lane
+# file's `lane:` value may legitimately be empty, so the value is TAGGED.
+SL14D_H="$SL_A/sub/HANDOFF-sl14d.md"
+printf '# Handoff\n\ndone-check: true\n\nDo sl14d.\n' > "$SL14D_H"
+rm -f "$SL14D_H.dispatch" "$SL14D_H.dispatch".* 2>/dev/null
+live_json "running" "$SL_A/sub"
+bash "$SCRIPT" "$SL14D_H" "lane sl14d" --cwd "$SL_A/sub" >/dev/null 2>&1
+SL14D_KEY="$(sed -n 's/^lane=//p' "$SL14D_H.dispatch" 2>/dev/null | tail -1)"
+[ -n "$SL14D_KEY" ] || { echo "FAIL[SL-14d]: the fixture dispatch registered no lane, so this case asserts nothing"; fail=1; }
+assert_eq "$(sed -n 's/^lane_file_key=//p' "$SL14D_H.dispatch" | tail -1)" "none" "SL-14d the dispatch recorded that the path held no lane file"
+SL14D_REC_F="$(sed -n 's/^handoff=//p' "$SL14D_H.dispatch" | tail -1)"
+[ -n "$SL14D_REC_F" ] || { echo "FAIL[SL-14d]: the fixture dispatch recorded no handoff= path"; fail=1; }
+printf -- '---\nlane: sl14d-someone-else\nstatus: open\n---\n\nbody\n' > "$SL14D_H"
+SL14D_BEFORE="$(cat "$SL14D_H")"
+live_json "running" "$SL_A/sub"
+out="$(bash "$SCRIPT" --close "$SL14D_KEY" cancelled --lesson='wrote a-seat-closing-its-slice-can-strand-the-whole-arc' 2>&1)"; code=$?
+assert_eq "$code" "0" SL-14d
+assert_eq "$(cat "$SL14D_H")" "$SL14D_BEFORE" "SL-14d the lane file that took the path is byte-identical"
+assert_contains "left $SL14D_REC_F as it was: the record names it, but that path held no lane file at dispatch and its lane: line now says sl14d-someone-else" "$out" SL-14d
+rm -f "$SL14D_H" "$SL14D_H.dispatch" "$SL14D_H.dispatch".* 2>/dev/null
+
+# ---- SL-14e. a record from BEFORE lane_file_key still closes its lane file ---
+# The field is new, and every record already on disk predates it. If an absent
+# value refused the write, this fix would stop closing the lane files of every
+# lane dispatched before today -- the defect it exists to repair, re-introduced
+# from the other side. An absent value therefore keeps path identity alone, and
+# this case is the proof that the three-state read is SATISFIABLE in that state
+# rather than only failable.
+SL14E_F="$CLAUDE_OPS_DIR/lanes/sl14e-mine.md"
+printf -- '---\nlane: sl14e-mine\nstatus: open\npointer: %s\n---\n\ndone-check: true\n\nDo sl14e.\n' "$SL_A/sub/progress.md" > "$SL14E_F"
+rm -f "$SL14E_F.dispatch" "$SL14E_F.dispatch".* 2>/dev/null
+live_json "running" "$SL_A/sub"
+bash "$SCRIPT" "$SL14E_F" "lane sl14e" --cwd "$SL_A/sub" >/dev/null 2>&1
+SL14E_KEY="$(sed -n 's/^lane=//p' "$SL14E_F.dispatch" 2>/dev/null | tail -1)"
+[ -n "$SL14E_KEY" ] || { echo "FAIL[SL-14e]: the fixture dispatch registered no lane, so this case asserts nothing"; fail=1; }
+# the record as it would have been written before the field existed
+grep -v '^lane_file_key=' "$SL14E_F.dispatch" > "$SL14E_F.dispatch.old" && mv -f "$SL14E_F.dispatch.old" "$SL14E_F.dispatch"
+assert_eq "$(grep -c '^lane_file_key=' "$SL14E_F.dispatch" | tr -d ' ')" "0" "SL-14e the fixture record carries no lane_file_key"
+live_json "running" "$SL_A/sub"
+out="$(bash "$SCRIPT" --close "$SL14E_KEY" completed --lesson='wrote a-seat-closing-its-slice-can-strand-the-whole-arc' 2>&1)"; code=$?
+assert_eq "$code" "0" SL-14e
+assert_eq "$(sed -n 's/^status: //p' "$SL14E_F")" "completed — closed $(date +%Y-%m-%d) by handoff.sh --close" "SL-14e an old record still closes its lane file"
+rm -f "$SL14E_F" "$SL14E_F.dispatch" "$SL14E_F.dispatch".* 2>/dev/null
+
+# ---- SL-14f. a lane_file_key in NO readable shape fails closed ---------------
+# The record is hand-edited often enough that a value in neither shape has to
+# have a reading, and the only safe one is a refusal: nothing can then prove
+# whose file sits at that path. The close still succeeds -- the record's
+# disposition is the lane's state -- and it NAMES the file it left alone.
+SL14F_F="$CLAUDE_OPS_DIR/lanes/sl14f-mine.md"
+printf -- '---\nlane: sl14f-mine\nstatus: open\npointer: %s\n---\n\ndone-check: true\n\nDo sl14f.\n' "$SL_A/sub/progress.md" > "$SL14F_F"
+rm -f "$SL14F_F.dispatch" "$SL14F_F.dispatch".* 2>/dev/null
+live_json "running" "$SL_A/sub"
+bash "$SCRIPT" "$SL14F_F" "lane sl14f" --cwd "$SL_A/sub" >/dev/null 2>&1
+SL14F_KEY="$(sed -n 's/^lane=//p' "$SL14F_F.dispatch" 2>/dev/null | tail -1)"
+SL14F_REC_F="$(sed -n 's/^handoff=//p' "$SL14F_F.dispatch" 2>/dev/null | tail -1)"
+[ -n "$SL14F_KEY" ] && [ -n "$SL14F_REC_F" ] || { echo "FAIL[SL-14f]: the fixture dispatch registered no lane or no handoff= path"; fail=1; }
+printf 'lane_file_key=%s\n' 'sl14f-mine' >> "$SL14F_F.dispatch"   # the UNTAGGED shape: a hand edit, or a record from a version that wrote it bare
+SL14F_BEFORE="$(cat "$SL14F_F")"
+live_json "running" "$SL_A/sub"
+out="$(bash "$SCRIPT" --close "$SL14F_KEY" completed --lesson='wrote a-seat-closing-its-slice-can-strand-the-whole-arc' 2>&1)"; code=$?
+assert_eq "$code" "0" SL-14f
+assert_eq "$(cat "$SL14F_F")" "$SL14F_BEFORE" "SL-14f the lane file is left byte-identical"
+assert_contains "left $SL14F_REC_F as it was: its dispatch record carries a lane_file_key in no readable shape (sl14f-mine)" "$out" SL-14f
+rm -f "$SL14F_F" "$SL14F_F.dispatch" "$SL14F_F.dispatch".* 2>/dev/null
+
+# ---- SL-13c. a bound of 0 reads the WHOLE front matter ----------------------
+# A bounded read that truncates the front matter returns an EMPTY field, which
+# is indistinguishable from a field that is present and empty -- so two bounded
+# reads of two DIFFERENT lane files compare EQUAL, and the close chooses which
+# file to write by exactly that comparison (Codex review, finding 2). The
+# listing keeps its bound because it prints a row; every identity caller passes
+# 0. Both sides are asserted here: the bound still truncates, and 0 does not.
+SL13C="$CLAUDE_OPS_DIR/lanes/sl13c-late.md"
+sl13c_write() {   # $1=path  $2=the lane: value, written AFTER 64 KiB of front matter
+  { printf -- '---\n'
+    awk 'BEGIN { pad = ""; while (length(pad) < 88) pad = pad "x"; for (i = 0; i < 800; i++) print "note: " pad }'
+    printf 'lane: %s\nstatus: open\npointer: %s\n---\n\ndone-check: true\n\nDo sl13c.\n' "$2" "$SL_A/sub/progress.md"
+  } > "$1"
+}
+sl13c_lane_offset() { awk '/^lane: /{ print off; exit } { off += length($0) + 1 }' "$1"; }
+sl13c_write "$SL13C" sl13c-late
+SL13C_OFF="$(sl13c_lane_offset "$SL13C")"
+[ "${SL13C_OFF:-0}" -gt 65536 ] || { echo "FAIL[SL-13c]: the fixture puts lane: at byte ${SL13C_OFF:-0}, inside the 65536 bound, so neither side of this case asserts anything"; fail=1; }
+assert_eq "$( ( . "$SL9_LIB"; lane_file_read "$SL13C" 65536 && printf '%s' "${LANE_FM_LANE:-<empty>}" ) )" "<empty>" "SL-13c the listing's bound still truncates"
+assert_eq "$( ( . "$SL9_LIB"; lane_file_read "$SL13C" 0 && printf '%s' "${LANE_FM_LANE:-<empty>}" ) )" "sl13c-late" "SL-13c a bound of 0 reads the lane: past it"
+
+# ---- SL-14g. the recorded identity is read UNBOUNDED at both ends ------------
+# The same substitution SL-14c refuses, hidden by the bound instead of by the
+# path: both files' `lane:` lines sit past 65,536, so a bounded read called them
+# both the empty lane, the comparison passed, and the close wrote the
+# REPLACEMENT. The dispatch must record the real value, and the close must read
+# the real value, or the guard is satisfied by two truncations.
+rm -f "$SL13C.dispatch" "$SL13C.dispatch".* 2>/dev/null
+live_json "running" "$SL_A/sub"
+bash "$SCRIPT" "$SL13C" "lane sl14g" --cwd "$SL_A/sub" >/dev/null 2>&1
+SL14G_KEY="$(sed -n 's/^lane=//p' "$SL13C.dispatch" 2>/dev/null | tail -1)"
+SL14G_REC_F="$(sed -n 's/^handoff=//p' "$SL13C.dispatch" 2>/dev/null | tail -1)"
+[ -n "$SL14G_KEY" ] && [ -n "$SL14G_REC_F" ] || { echo "FAIL[SL-14g]: the fixture dispatch registered no lane or no handoff= path"; fail=1; }
+assert_eq "$(sed -n 's/^lane_file_key=//p' "$SL13C.dispatch" | tail -1)" "lane:sl13c-late" "SL-14g the dispatch recorded the lane: past the bound"
+sl13c_write "$SL13C" sl14g-replacement
+SL14G_OFF="$(sl13c_lane_offset "$SL13C")"
+[ "${SL14G_OFF:-0}" -gt 65536 ] || { echo "FAIL[SL-14g]: the replacement's lane: is at byte ${SL14G_OFF:-0}, inside the bound, so this case cannot tell the two reads apart"; fail=1; }
+SL14G_BEFORE="$(cat "$SL13C")"
+live_json "running" "$SL_A/sub"
+out="$(bash "$SCRIPT" --close "$SL14G_KEY" cancelled --lesson='wrote a-seat-closing-its-slice-can-strand-the-whole-arc' 2>&1)"; code=$?
+assert_eq "$code" "0" SL-14g
+assert_eq "$(cat "$SL13C")" "$SL14G_BEFORE" "SL-14g the replacement lane file is byte-identical"
+assert_contains "left $SL14G_REC_F as it was: the record names it, but its lane: line says sl14g-replacement where the dispatch recorded sl13c-late" "$out" SL-14g
+rm -f "$SL13C" "$SL13C.dispatch" "$SL13C.dispatch".* 2>/dev/null
+
+# ---- SL-14h. a front matter the writer cannot take is NAMED, not skipped -----
+# `---\nlane: x\nobjective: work` with no status and no closing `---` has
+# nothing to replace and nowhere to put a status, so both the predicate and the
+# writer refuse it (SL-13b pins that pair). `lane_file_read` still reads its
+# fields, so every listing shows it as open work with NO-STATUS-LINE -- and the
+# close used to drop it with `|| continue`, removing the dispatch link in
+# silence while the file went on reading open (Codex review, finding 5). The
+# silence is what this lane exists to remove, so the close says which file it
+# left and what is wrong with it.
+SL14H_F="$CLAUDE_OPS_DIR/lanes/sl14h-mine.md"
+printf -- '---\nlane: sl14h-mine\nstatus: open\npointer: %s\n---\n\ndone-check: true\n\nDo sl14h.\n' "$SL_A/sub/progress.md" > "$SL14H_F"
+rm -f "$SL14H_F.dispatch" "$SL14H_F.dispatch".* 2>/dev/null
+live_json "running" "$SL_A/sub"
+bash "$SCRIPT" "$SL14H_F" "lane sl14h" --cwd "$SL_A/sub" >/dev/null 2>&1
+SL14H_KEY="$(sed -n 's/^lane=//p' "$SL14H_F.dispatch" 2>/dev/null | tail -1)"
+SL14H_REC_F="$(sed -n 's/^handoff=//p' "$SL14H_F.dispatch" 2>/dev/null | tail -1)"
+[ -n "$SL14H_KEY" ] && [ -n "$SL14H_REC_F" ] || { echo "FAIL[SL-14h]: the fixture dispatch registered no lane or no handoff= path"; fail=1; }
+# the replacement keeps the `done-check:` line, because the close reads that
+# from this same file and refuses at that gate first -- without it this case
+# exits 2 there and never reaches the lane file write it exists to assert
+printf -- '---\nlane: sl14h-mine\nobjective: work\n\ndone-check: true\n' > "$SL14H_F"
+assert_eq "$( ( . "$SL9_LIB"; lane_file_read "$SL14H_F" 0; lane_status_shown ) )" "NO-STATUS-LINE" "SL-14h the listings do read this file as open work"
+SL14H_BEFORE="$(cat "$SL14H_F")"
+live_json "running" "$SL_A/sub"
+out="$(bash "$SCRIPT" --close "$SL14H_KEY" completed --lesson='wrote a-seat-closing-its-slice-can-strand-the-whole-arc' 2>&1)"; code=$?
+assert_eq "$code" "0" SL-14h
+assert_eq "$(cat "$SL14H_F")" "$SL14H_BEFORE" "SL-14h the unwritable lane file is left byte-identical"
+assert_contains "left $SL14H_REC_F as it was: its front matter carries no \`lane:\` line with a \`status:\` line or a closing --- to put one under" "$out" SL-14h
+rm -f "$SL14H_F" "$SL14H_F.dispatch" "$SL14H_F.dispatch".* 2>/dev/null
+
 # Nothing below this line depends on a seat, and a seat left running would idle
 # for a minute after the suite has printed its verdict.
 pkill -f "$tmp/seat/claude" 2>/dev/null || true
+
+# ---- SL-15. `decided`: the one OPEN status this library knows by name --------
+# A lane whose owner has ANSWERED is still open work, because somebody has to
+# build the answer. The value therefore has to be readable by every reader of
+# `status:` before it is written anywhere: a status one reader calls open and
+# another calls closed makes a lane either reported twice or silently dropped,
+# and no diff answers which. This case is readers 1 and 3 of that table; the
+# listing is IL-18 in tests/inject-ops-lanes.test.sh and the board carries its
+# own.
+#
+# READER 1 -- lane_status_is_closed. `decided` must be OPEN, in every shape a
+# hand-writer produces. It is swept in SL-9's open list above, with the six
+# closed spellings beside it as the control; the sweep here is the two
+# predicates the value brought with it.
+sl15d() { ( . "$SL9_LIB"; lane_status_is_decided "$1" && echo decided || echo not ); }
+sl15t() { ( . "$SL9_LIB"; lane_status_decided_has_tail "$1" && echo tail || echo no-tail ); }
+for sl15c in "decided" "decided — the answer is in docs/design-decisions.md" \
+             "decided (2026-11-30, Q11 yes)" "decided   " "decided --"; do
+  assert_eq "$(sl15d "$sl15c")" "decided" "SL-15 is-decided [$sl15c]"
+done
+# ...and the near misses, each of which would be a lane silently promoted into
+# the startable group: a longer word that merely begins with it, the value
+# mentioning it in a prose TAIL rather than as the state, and the empty value.
+for sl15n in "decidedly" "undecided" "open — decided elsewhere" "open" "" "completed — decided long ago"; do
+  assert_eq "$(sl15d "$sl15n")" "not" "SL-15 not-decided [$sl15n]"
+done
+# The TAIL is the other half of the contract, and it is a weaker claim than the
+# rule it serves -- it answers "did a human write one", never "does it name the
+# decision", which no predicate over a string can answer.
+for sl15y in "decided — docs/design-decisions.md Q11" "decided (PR #10)" "decided see the brief"; do
+  assert_eq "$(sl15t "$sl15y")" "tail" "SL-15 has-tail [$sl15y]"
+done
+# A bare value, whitespace, and the shape an em-dash template leaves behind when
+# the writer stopped at the dash. The last one is the case worth having: it
+# LOOKS annotated and says nothing.
+for sl15x in "decided" "decided " "decided   " "decided --" "decided — " "decided ---"; do
+  assert_eq "$(sl15t "$sl15x")" "no-tail" "SL-15 no-tail [$sl15x]"
+done
+# ...and a value that is not decided at all answers no-tail rather than
+# complaining, so a caller cannot read an ordinary open lane as a defect.
+for sl15o in "open" "open — a long prose tail that names plenty" "completed — PR #67" ""; do
+  assert_eq "$(sl15t "$sl15o")" "no-tail" "SL-15 no-tail non-decided [$sl15o]"
+done
+#
+# READER 3 -- handoff.sh --close. A decided lane can still be closed, and the
+# close overwrites the value through the one writer, so the file reads CLOSED
+# afterwards by the library's own reader rather than by a string comparison
+# this test invents. The fixture starts from `decided` and not from `open`,
+# which is the whole point: a new status value that the close could not
+# overwrite would strand every lane that ever reached it.
+SL15_LANE="$(SL_DISPATCH sl15 "$SL_A/sub")"
+[ -n "$SL15_LANE" ] || { echo "FAIL[SL-15]: the fixture dispatch registered no lane, so this case asserts nothing"; fail=1; }
+SL_LANEFILE "$SL15_LANE" "decided — the answer is in docs/design-decisions.md" "$SL_A/sub/progress.md"
+# the control, read before the close: the fixture really is in the new state,
+# so a close that did nothing could not pass this case by accident.
+assert_eq "$( ( . "$SL9_LIB"; lane_file_read "$CLAUDE_OPS_DIR/lanes/$SL15_LANE.md" 0; lane_status_is_decided "$LANE_FM_STATUS" && echo decided || echo not ) )" "decided" "SL-15 fixture"
+assert_eq "$( ( . "$SL9_LIB"; lane_file_read "$CLAUDE_OPS_DIR/lanes/$SL15_LANE.md" 0; lane_status_is_closed "$LANE_FM_STATUS" && echo closed || echo open ) )" "open" "SL-15 fixture is open"
+live_json "running" "$SL_A/sub"
+out="$(bash "$SCRIPT" --close "$SL15_LANE" completed --lesson='wrote a-decided-lane-is-open-work-that-names-its-answer' 2>&1)"; code=$?
+assert_eq "$code" "0" "SL-15 close"
+assert_eq "$( ( . "$SL9_LIB"; lane_file_read "$CLAUDE_OPS_DIR/lanes/$SL15_LANE.md" 0; lane_status_is_closed "$LANE_FM_STATUS" && echo closed || echo open ) )" "closed" "SL-15 close"
+assert_eq "$( ( . "$SL9_LIB"; lane_file_read "$CLAUDE_OPS_DIR/lanes/$SL15_LANE.md" 0; lane_status_is_decided "$LANE_FM_STATUS" && echo decided || echo not ) )" "not" "SL-15 close overwrote the value"
+rm -f "$CLAUDE_OPS_DIR/lanes/$SL15_LANE.md"
 
 # The verdict is the LAST line of this file on purpose: it used to sit above the
 # cases appended after it, so those cases printed their failures and the suite

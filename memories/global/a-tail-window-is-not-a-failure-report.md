@@ -32,6 +32,38 @@ line buffering (`stdbuf -oL`, `script`, `PYTHONUNBUFFERED`).
 that should have carried the cause was structurally incapable of carrying it. Chasing the
 subject before fixing the channel spends runs to learn nothing.
 
+An assertion script carries the same defect in its own body, and there the printed count is
+the lie. A script that DRIVES its subject between assertions (a click, a keypress, a state
+write) throws out of that driving call the moment a defect removes the thing it reaches for,
+which ends the run with a stack trace, no summary line, and every assertion below it
+unevaluated. One defect then reports as one failure, and the number printed is not the number
+measured. Route every driving call through a helper that names the step it could not take,
+records it as a failure, and CARRIES ON, so the run reaches its own summary; the tell that
+the helper was needed is a mutant whose predicted assertion never appears in the output
+either way. Measured: one mutant gave 1 failure and a stack trace, and 4 failures with a
+summary once driving reported instead of throwing — the missing three included the strongest
+claim in the file, a twenty-four-case sweep of the rule the mutant broke.
+
+**Where the reported text is a CONCATENATION of per-stage sections, the eviction is
+certain rather than unlucky.** Stages run in a fixed order, so the tail of the joined
+stream belongs to the LAST stage by construction — and the last stage is usually the
+longest, because that is why it was put last. A reporter printing `output[-4000:]` of
+eight joined suites therefore quotes the suite that PASSED, every time, and names neither
+the failing stage nor its exit code. Measured 2026-11-30 in `scripts/mutate.py`: a
+positive-control failure printed 4,000 characters of a 259-case Playwright run that had
+passed, and the real cause — a typecheck-style assertion four suites earlier — was not in
+the window at all. Two whole runs were spent on "the control fails and I cannot see why".
+The fix is structural and not a bigger window: return one `(label, exit code, output)`
+section per stage instead of one string, list EVERY stage's code so a reader can see what
+ran, and quote only the failing sections' own tails. Give the all-passing case its own
+sentence, because a run judged failed with no failing stage is a defect in the reporter
+and not a verdict about the subject. The one-line reason beside a verdict is read from
+the FIRST FAILING section, never scanned across the whole stream, or it can be attributed
+to a stage that passed; and a stage with no test in it (a typecheck, a lint rule, a guard
+script) prints no `✖` mark, so a reporter looking only for that mark says "a test failed"
+about a run where no test ran.
+
 **How to apply:** when a failure report gives you nothing to act on, fix the REPORTER
 before re-running the subject. Related: [[a-control-must-match-the-probes-shape]],
-[[verify-claims-against-artifacts]], [[unambiguous-status-and-logs]].
+[[verify-claims-against-artifacts]], [[unambiguous-status-and-logs]],
+[[a-jobs-first-failing-step-hides-the-steps-behind-it]].

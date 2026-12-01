@@ -83,16 +83,40 @@ def findings_in(line):
 # skip is COUNTED in the report rather than silent.
 HARNESS_OWNED = ('synced', '.trash')
 
+# A harness generation directory's name: <epoch-ms>-<pid>-<md5>-<random>. No hand-made directory
+# has this shape, which is what lets it serve as the second FACT below.
+GENERATION_STAMP = re.compile(r'^\d+-\d+-[0-9a-f]{32}-[A-Za-z0-9]+$')
+
+
+def _every_child_is_a_generation(p):
+    """True iff ``p`` is non-empty and EVERY child is a stamp-named generation directory.
+
+    The harness's ``.trash`` shape MOVED. Measured 2026-11-18, its 13 entries were
+    ``<stamp>/<skill>/`` with no ``manifest.json`` at any depth the globs below reach, so the
+    manifest test alone stopped recognising a container it was written for and the guard walked 13
+    trashed copies of the harness's OWN skills -- reddening the live-tree leg over prose this repo
+    cannot fix. Quantifying over every child keeps the exemption STRUCTURAL: one hand-made
+    directory among them puts the whole container back in scope.
+    """
+    try:
+        kids = list(p.iterdir())
+    except OSError:
+        return False
+    return bool(kids) and all(k.is_dir() and GENERATION_STAMP.match(k.name) for k in kids)
+
 
 def is_harness_owned(path):
     """True iff ``path`` is a harness sync container: reserved name, real dir, no SKILL.md of its
-    own, and a ``manifest.json`` in a generation directory at depth 1 (synced) or 2 (.trash)."""
+    own, and EITHER a ``manifest.json`` in a generation directory at depth 1 (synced) or 2
+    (.trash), OR every child a stamp-named generation directory. Both facts are required -- the
+    name alone never exempts, so a hand-made skill called ``synced`` is still scanned."""
     p = pathlib.Path(path)
     if p.name not in HARNESS_OWNED or p.is_symlink() or not p.is_dir():
         return False
     if (p / 'SKILL.md').exists():
         return False
-    return any(p.glob('*/manifest.json')) or any(p.glob('*/*/manifest.json'))
+    return (any(p.glob('*/manifest.json')) or any(p.glob('*/*/manifest.json'))
+            or _every_child_is_a_generation(p))
 
 
 def iter_md(root, skipped=None):

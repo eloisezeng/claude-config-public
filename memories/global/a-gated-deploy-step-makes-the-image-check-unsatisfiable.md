@@ -1,6 +1,6 @@
 ---
 name: a-gated-deploy-step-makes-the-image-check-unsatisfiable
-description: a deploy pipeline that gates its STEPS yields a green, correctly-pinned run that shipped nothing — so "confirm the running image carries your merge SHA" can be unsatisfiable BY DESIGN; the tell is elapsed time, and the right answer is to report the non-event, never to force a deploy
+description: a deploy pipeline that gates its STEPS yields a green, correctly-pinned run that shipped nothing — so "confirm the running image carries your merge SHA" can be unsatisfiable BY DESIGN; read the STEP conclusions and production's image tag, never elapsed time, which a concurrency queue inflates, and report the non-event rather than forcing a deploy
 metadata:
   type: feedback
 scope: global
@@ -21,11 +21,28 @@ re-running or re-reading will change that.
 A successor that treats it as a required outcome will either force a deploy nobody asked for, re-run
 a workflow to chase it, or write a verification sentence it did not earn.
 
-**The tell is elapsed time, not any flag.** Nothing in `status`, `conclusion` or the job list says
-"deployed nothing" — all three read exactly as a real deploy does.
-What separates them is the clock: a run that builds an image and replaces a machine takes minutes,
-and this one takes seconds.
-Treat a sub-minute deploy run as a claim to disprove.
+**Nothing in `status`, `conclusion` or the job list says "deployed nothing"** — all three read
+exactly as a real deploy does.
+A short elapsed time is a hint, and it is NOT a reliable tell: a **concurrency group** (`concurrency:
+deploy-group`) can hold the run behind a sibling deploy for minutes, so a non-event's wall clock
+reads like a real deploy's. Measured 2026-11-24 on `your-org/your-other-project`: a docs-only merge's
+deploy run took about four minutes end to end and shipped nothing, because it spent the first four
+of them queued behind a sibling.
+
+**Read the step conclusions and the scope step's own output instead**, which answer directly:
+
+    gh api repos/<O>/<R>/actions/jobs/<id> --jq '[.steps[]|{n:.name,c:.conclusion}]'
+
+A non-event shows the scope step and any freeze re-check `success` and then every real deploy step
+(`setup-flyctl`, `flyctl deploy`, the smoke check) **`skipped`** — and `skipped` means NEVER
+EVALUATED, so quote the scope step's line (`docs-only change (N path(s)) — skipping …`) rather than
+inferring it.
+
+**Then prove it from production, by the identity that would have moved.** Read the running image
+tag: on a non-event it names a DIFFERENT commit than yours, usually the last sibling that really
+deployed (measured: `Image …:gh-fe3b30b296ed…` at machine version 705, against a merge sha of
+`932cab59bb31…`). That is a positive reading rather than an absence, so it cannot be satisfied by
+a check that simply failed to look — [[absence-needs-a-probe-that-could-see-presence]].
 
 **Why:** measured 2026-10-28 landing PR #521 (documentation only, one prose file) on
 your-other-project. Merge `b1dd4a6f`, deploy run `40738967525`: `deploy interlock` success,

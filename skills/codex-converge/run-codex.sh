@@ -94,8 +94,16 @@ _refuse_multitrack_job() {
         }
       }
       if (job == "" || !(job in ppid)) { print "ABSTAIN"; exit }
+      # The ancestors of this launch are not sibling lenses: the shell that
+      # started it carries "run-codex.sh --track ..." in its command text, and
+      # when that text names the track through a shell variable the literal
+      # token differs from the expanded one, so the guard refused every launch
+      # written that way as a second lens in its own job. (No apostrophes in
+      # this comment: the awk program is single-quoted.)
+      a = ppid[me]
+      while (a != "" && a != "1" && a != "0" && (a in ppid)) { anc[a] = 1; a = ppid[a] }
       for (q in cmd) {
-        if (q == me) continue
+        if (q == me || (q in anc)) continue
         if (cmd[q] !~ /run-codex\.sh/ && cmd[q] !~ /loop\.py/) continue
         n = split(cmd[q], f, /[ \t]+/); t = ""
         for (i = 1; i <= n; i++) {

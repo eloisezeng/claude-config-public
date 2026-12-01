@@ -255,7 +255,11 @@ def run_hook(root: str) -> str:
     reporting zero loss while the hook silently loses half the index.
     """
     return subprocess.run(
-        ["bash", os.path.join(os.path.abspath(root), "inject-global-memory.sh")],
+        # --all: every PART the SessionStart hooks inject, concatenated. The bare
+        # command prints only part 1 since the index was split under the harness's
+        # 10,000-char inline limit, and measuring part 1 would report the other
+        # parts as dropped.
+        ["bash", os.path.join(os.path.abspath(root), "inject-global-memory.sh"), "--all"],
         capture_output=True,
         text=True,
         env={**os.environ,
@@ -501,6 +505,88 @@ def load_baseline() -> dict:
 # ---------------------------------------------------------------------------
 
 
+def guarded_metric(root: str, path: str):
+    """Which per-entry limit governs `path`, or None when none does.
+
+    Resolved against the repo ROOT, deliberately, rather than matched on basename. A project's
+    own CLAUDE.md and its `.claude/memory/MEMORY.md` are ordinary files with their own budgets;
+    gating them by THIS repo's session-start ratchet would refuse writes the ratchet says nothing
+    about. Only these two files are loaded into every session by the SessionStart hooks, and only
+    these two are measured by `--check`.
+    """
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return None
+    guarded = {
+        os.path.realpath(os.path.join(root, "CLAUDE.md")):
+            ("directive_max_bytes", "working directive", "## Working directives"),
+        os.path.realpath(os.path.join(root, "memories", "global", "MEMORY.md")):
+            ("index_max_bytes", "MEMORY.md index line", None),
+    }
+    return guarded.get(real)
+
+
+def oversized_entries(root: str, path: str, text: str):
+    """Every entry in `text` that exceeds the limit governing `path`.
+
+    Returns (metric_label, limit, [(bytes, entry), ...]) or None when `path` is not guarded.
+    The extraction is the SAME `section`/`bullets`/`index_lines` used by `--check`, and the limit
+    is read from the same baseline file, so a write-time gate and the suite cannot disagree about
+    what an entry is or how large one may be.
+    """
+    hit = guarded_metric(root, path)
+    if hit is None:
+        return None
+    key, label, heading = hit
+    limit = load_baseline()["limits"][key]
+    entries = bullets(section(text, heading)) if heading else index_lines(text)
+    over = [(len(e.encode("utf-8")), e) for e in entries
+            if len(e.encode("utf-8")) > limit]
+    over.sort(reverse=True)
+    return label, limit, over
+
+
+def cmd_check_entries(root: str, path: str, content_from: str | None) -> int:
+    """Measure ONE file's per-entry sizes, for an authoring-time gate.
+
+    `--check` measures the whole repo and answers "is the tree green?". This answers "would this
+    file's entries pass?", for content that need not be on disk yet -- which is what a gate at the
+    moment of writing needs, and the reason the gate does not simply shell out to `--check`.
+
+    Exit 0 when clean or when the path is not guarded, 1 when an entry is over its limit, 2 when
+    the content could not be read at all. A CALLER THAT GATES A WRITE MUST TREAT 2 AS ALLOW:
+    refusing a write because this tool could not read a file would wedge the author over the
+    tool's own blind spot.
+    """
+    # Decided BEFORE the read, deliberately: an ungoverned path has nothing to measure, so
+    # reading it first reported a missing ungoverned file as "unreadable" (exit 2) when the honest
+    # answer is "not my business" (exit 0).
+    hit = guarded_metric(root, path)
+    if hit is None:
+        print(f"not guarded by the session-start ratchet: {path}")
+        return 0
+    try:
+        src = content_from if content_from else path
+        with open(src, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        print(f"context-budget: could not read {src}: {exc}", file=sys.stderr)
+        return 2
+    label, limit, over = oversized_entries(root, path, text)
+    if not over:
+        return 0
+    for n, entry in over:
+        print(f"FAIL: {label} is {n:,} B, over the {limit:,} B limit by {n - limit:,} B:",
+              file=sys.stderr)
+        print(f"       {entry[:140]}...", file=sys.stderr)
+    print(f"\nThe limit is a DOWN-ONLY ratchet in bin/context-budget.json: it cannot be raised to "
+          f"fit this entry.\nTrim the entry to {limit:,} B, keeping every backticked term and every "
+          f"measured number -- the prose\nis what is recoverable, a dropped fact is not.",
+          file=sys.stderr)
+    return 1
+
+
 def cmd_check(root: str) -> int:
     m = measure(root)
     base = load_baseline()
@@ -559,7 +645,7 @@ def injection_menu(root: str, budgets) -> list:
             open(alt, "w", encoding="utf-8").write(
                 re.sub(r"^budget=\d+", f"budget={b}", hook, count=1, flags=re.M))
             out = subprocess.run(
-                ["bash", alt], capture_output=True, text=True,
+                ["bash", alt, "--all"], capture_output=True, text=True,
                 env={**os.environ, "CLAUDE_GLOBAL_MEMORY_DIR":
                      os.path.join(src_dir, "memories", "global")}).stdout
             cap = re.search(r"hooks abbreviated to (\d+) chars", out)
@@ -686,9 +772,15 @@ def main() -> int:
                     help="ranked offenders, with the facts a trim would lose")
     ap.add_argument("--set-baseline", action="store_true",
                     help="lower the limits to current values; never raises")
+    ap.add_argument("--check-entries", metavar="PATH",
+                    help="measure ONE file's per-entry sizes, for a write-time gate")
+    ap.add_argument("--content-from", metavar="FILE",
+                    help="with --check-entries: measure THIS content as if it were PATH")
     ap.add_argument("--root", default=ROOT,
                     help="repo root to measure (the tests point this at a copy)")
     a = ap.parse_args()
+    if a.check_entries:
+        return cmd_check_entries(a.root, a.check_entries, a.content_from)
     if a.set_baseline:
         return cmd_set_baseline(a.root)
     if a.report:

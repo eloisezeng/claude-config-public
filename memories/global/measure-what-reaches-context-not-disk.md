@@ -46,6 +46,17 @@ controls: it moves when someone ELSE writes. Test the classification the same
 way — compute what a single new honest entry of typical size does to the metric;
 if it rises, the metric belongs in the bill, whatever it is named.
 
+**Read the cap from the ratchet, and check an entry's HEADROOM before folding into it.**
+The per-entry limits are down-only and live in `bin/context-budget.json`, so the number is read,
+never remembered: measured 2026-11-20 it is 700 B for a working directive and 522 B for a
+`MEMORY.md` index line, both well below the 977 B the 2026-09-02 measurement above was taken under.
+Folding a new rule into a related directive is the default instinct and the cap is what decides:
+that day's target entry was already 656 B, leaving 44 B, so a 356 B clause took it to 1,098 B and
+`hooks/context-entry-size-gate.mjs` failed the turn that wrote it. Restoring the entry byte-for-byte
+and giving the rule its OWN 529 B entry passed, and `bin/context-budget.py` then read the longest
+directive at 700 B of 700 B — the pre-existing maximum, so neither entry moved the ratchet.
+A new entry is free; a bloated one is not, which is the whole point of enforcing PER ENTRY.
+
 **Why:** a silent cap converts an accumulating index into an invisible one, and
 every guard around it (parity test, sanitizer, suite) can be green throughout.
 
@@ -56,3 +67,22 @@ a formatting note. Assert runtime parity on OUTPUT, not on the shared constant.
 Slice and measure in the SAME unit. And re-check any counting predicate after the
 format it reads changes — see [[verify-claims-against-artifacts]],
 [[a-control-must-match-the-probes-shape]], [[absence-needs-a-probe-that-could-see-presence]].
+
+**The harness is a cap too.** A hook output of 10,000 chars or more is saved to a file
+and the model gets a 2,048-byte PREVIEW (measured 2026-11-19 from transcripts: largest
+ever inlined 9,971, smallest ever replaced 10,045), so a producer that drops nothing
+still loses 88% of a 25 KB index. The global index is therefore split into parts of
+≤ 9,000 bytes, one SessionStart hook per part (`inject-global-memory.sh --part=N`,
+`parts=` in that file). Verify by reading the session TRANSCRIPT's `hook_success.content`
+(what the model received), never the hook's stdout.
+
+**An abbreviating cap can still cut a NAME.** Abbreviating instead of dropping is only half
+the rule: the cap also has to know WHERE an entry's prose begins. Measured 2026-11-20: the
+global index's abbreviator split each entry at the FIRST ` — `, which for every entry whose
+link text is its slug separates the link from the hook — but one live entry carried an em dash
+inside its TITLE, so the split put `](slug.md)` inside the hook and the cap trimmed it away.
+That memory injected as `- [An inherited prediction names a population` and no session could
+Read the body it names, while the entry COUNT stayed right, so every count-based check read
+green and only a set comparison could see it. Derive a cap's split point from STRUCTURE (after
+the link), never from the first occurrence of a separator character, and assert the property
+directly: no injected entry may open `- [` and never close the bracket.

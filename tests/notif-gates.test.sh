@@ -151,12 +151,18 @@ mkdir -p "$tmp/n6/home/.claude"
 stub_bin "$tmp/n6/bin" "$tmp/n6/afplay.log"
 # Gates ON: each ringing type must reach afplay with its own sound.
 for g in $WANT; do : > "$tmp/n6/home/.claude/$g"; done
-for pair in "agent_needs_input:Glass" "idle_prompt:Glass"; do
+for pair in "agent_needs_input:Glass" "permission_prompt:Glass"; do
   ntype="${pair%%:*}"; want_snd="${pair##*:}"
   : > "$tmp/n6/afplay.log"
   fire "$tmp/n6/home" "$tmp/n6/bin" "$ntype"
   assert_contains "/System/Library/Sounds/$want_snd.aiff" "$(cat "$tmp/n6/afplay.log")" "N6-$ntype"
 done
+# idle_prompt must ring NOTHING with every gate ON (2026-11-14): it repeats the Stop
+# chime for a turn that has already ended, and the Stop hook now rings exactly when
+# a turn ends waiting on her. permission_prompt above is the ringing control.
+: > "$tmp/n6/afplay.log"
+fire "$tmp/n6/home" "$tmp/n6/bin" "idle_prompt"
+assert_eq "$(cat "$tmp/n6/afplay.log")" "" N6-idle_prompt-silent
 # agent_completed must ring NOTHING even with every gate ON ("the chime shouldn't
 # ring when a background agent finishes", 2026-09-04). Asserted with the gates ON
 # because that is the only state where the bug is reachable: every type falling
@@ -188,8 +194,9 @@ assert_eq "$(cat "$tmp/n6/afplay.log")" "" N6-control
 # means "your turn to prompt", so it must not fire while something is still
 # running (reported 2026-08-05: "u chime even when background agents are still
 # running"). Both directions are asserted; ringing is worthless if it always rings.
-stop_fire() { # $1 = fake HOME, $2 = shim dir, $3 = running-task JSON array
-  printf '{"hook_event_name":"Stop","session_id":"n7sid","background_tasks":%s}' "$3" \
+stop_fire() { # $1 = fake HOME, $2 = shim dir, $3 = running-task JSON array, $4 = optional last message (JSON string)
+  local msg=""; [ -n "${4:-}" ] && msg=",\"last_assistant_message\":$4"
+  printf '{"hook_event_name":"Stop","session_id":"n7sid","background_tasks":%s%s}' "$3" "$msg" \
     | HOME="$1" PATH="$2:$PATH" bash "$REPO/hooks/stop-event.sh" >/dev/null 2>&1
   local i=0; while [ "$i" -lt 40 ] && [ ! -s "$tmp/n7/afplay.log" ]; do /bin/sleep 0.05; i=$((i+1)); done
 }
@@ -211,6 +218,40 @@ else
   stop_fire "$tmp/n7/home" "$tmp/n7/bin" '[{"status":"running"}]'
   assert_eq "$(cat "$tmp/n7/afplay.log")" "" N7-muted
   assert_contains "StopBellSuppressed" "$(cat "$tmp/n7/home/.claude/hook-events.log")" N7-logged
+  # (d) the session is NOT done -> silent, with nothing running (2026-11-14, the user: "the chime should
+  #     play if the session is done and there's nothing left for claude to do i.e. claude did not
+  #     handoff this session to another"): a RUNNING or HANDED OFF end-state, or a handoff's attach line
+  for m in '"Report in out.md.\n\nState: RUNNING — the watcher is armed."' \
+           '"Moved to a fresh seat.\n\nState: HANDED OFF to job 1234abcd."' \
+           '"Dispatched.\n\nclaude attach 1234abcd"'; do
+    : > "$tmp/n7/afplay.log"
+    stop_fire "$tmp/n7/home" "$tmp/n7/bin" '[]' "$m"
+    assert_eq "$(cat "$tmp/n7/afplay.log")" "" "N7-not-done-silent:$m"
+  done
+  assert_contains "session-not-done" "$(cat "$tmp/n7/home/.claude/hook-events.log")" N7-not-done-logged
+  # (e) needs input / BLOCKED / failed / a closing question -> rings
+  for m in '"Checked.\nneeds input: which root?"' '"Summary.\n\n**BLOCKED** on your answer to Q1."' \
+           '"failed: the repo does not exist"' '"Should I merge it now?"' \
+           '"Findings.\n\nI am blocked until you answer Q1–Q3."' \
+           '"❓ **Q1** - **Scope**: which root?\n\n➡️ The first one."'; do
+    : > "$tmp/n7/afplay.log"
+    stop_fire "$tmp/n7/home" "$tmp/n7/bin" '[]' "$m"
+    assert_contains "/System/Library/Sounds/Glass.aiff" "$(cat "$tmp/n7/afplay.log")" "N7-waits:$m"
+  done
+  # (f) a question posted beside the session's own running work -> silent: the session is not done,
+  #     and hold-questions-while-work-runs.mjs sends such a round back anyway
+  : > "$tmp/n7/afplay.log"
+  stop_fire "$tmp/n7/home" "$tmp/n7/bin" '[{"status":"running"}]' '"needs input: approve the spend?"'
+  assert_eq "$(cat "$tmp/n7/afplay.log")" "" N7-question-beside-work-silent
+  # (g) a finished report that asks nothing -> rings: the session is done (this superseded the same
+  #     morning's "ring only when the turn asks her something", which silenced finished reports)
+  : > "$tmp/n7/afplay.log"
+  stop_fire "$tmp/n7/home" "$tmp/n7/bin" '[]' '"Why did it fail? The lock was stale.\nresult: fixed and pushed."'
+  assert_contains "/System/Library/Sounds/Glass.aiff" "$(cat "$tmp/n7/afplay.log")" N7-finished-report-rings
+  # (h) "blocked" on something OTHER than her -> silent (a real turn end, 2026-11-14 replay)
+  : > "$tmp/n7/afplay.log"
+  stop_fire "$tmp/n7/home" "$tmp/n7/bin" '[]' '"State: RUNNING, blocked on a sibling session'"'"'s freeze with the wait armed."'
+  assert_eq "$(cat "$tmp/n7/afplay.log")" "" N7-blocked-on-sibling-silent
   # (c) gate removed -> silent even with nothing running (control for (a))
   rm -f "$tmp/n7/home/.claude/$RRN"
   : > "$tmp/n7/afplay.log"

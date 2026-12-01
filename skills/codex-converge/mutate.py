@@ -80,7 +80,8 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from loop import (Locks, arc_dir, ledger_append, node_test_counts, strip_ansi, tests_ran,  # noqa: E402
+from loop import (Locks, arc_dir, ledger_append, node_test_counts, pytest_counts,  # noqa: E402
+                  strip_ansi, tests_ran,
                   now as _now,
                   GATED_KINDS, admission_decision, gate, ledger_corrupt, ledger_read,
                   lock_dir_ready, path_lock_name,
@@ -142,10 +143,11 @@ def summary_line(output: str) -> str:
         text = strip_ansi(line).strip()
         if text.startswith('Tests '):
             return text
-    # `node --test` prints one counter per line instead of one summary line, so there is no
-    # single line to return; synthesise vitest's shape from its counters rather than teach
-    # `selected_tests` a second grammar.  See `loop.node_test_counts`.
-    counts = node_test_counts(output)
+    # `node --test` prints one counter per line instead of one summary line, and pytest prints a
+    # differently-shaped one (`29 passed in 0.24s`), so neither has a line to return; synthesise
+    # vitest's shape from their counters rather than teach `selected_tests` a second grammar.
+    # See `loop.node_test_counts` and `loop.pytest_counts`.
+    counts = node_test_counts(output) or pytest_counts(output)
     if counts is not None:
         return f"Tests {counts['pass']} passed | {counts['fail']} failed"
     return ''

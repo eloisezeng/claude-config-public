@@ -325,4 +325,174 @@ assert_eq "$rc" "0" IL-15
 assert_contains "NOT listed below: 2 file(s)" "$out" IL-15
 assert_contains "il14-control [open]" "$out" IL-15
 
+# ---- IL-16. an open lane the status writer would refuse is NAMED --------------
+# Measured 2026-11-19: 6 open lane files had no `---` fence, so the writer
+# refused them and each close left its file saying open. The writer now accepts
+# that shape; this pins the CHECK, which asks the writer itself (run dry), with a
+# shape it still refuses but the listing reads as an open lane: the `lane:`
+# line sits below a blank line, outside the unfenced front matter. The fenced
+# control and an unfenced lane the writer now accepts must NOT be named.
+assert_missing "CANNOT BE CLOSED" "$out" "IL-16 control: nothing unclosable yet"
+printf -- 'status: open\n\nlane: il16-stuck\n' > "$tmp/ops/lanes/il16-stuck.md"
+printf -- 'lane: il16-unfenced-ok\nstatus: open\n\n# body\n' > "$tmp/ops/lanes/il16-unfenced-ok.md"
+RUN
+assert_eq "$rc" "0" IL-16
+assert_contains "CANNOT BE CLOSED: il16-stuck — " "$out" IL-16
+assert_missing "il16-unfenced-ok —" "$out" "IL-16 accepted shape is not named"
+assert_contains "il16-unfenced-ok [open]" "$out" IL-16
+assert_missing "CANNOT BE CLOSED: il14" "$out" "IL-16 fenced control is not named"
+# ...and in the worker view too, where a seat's own lane may be the stuck one.
+out="$(CLAUDE_HANDOFF_LANE=il16-stuck bash "$SCRIPT" 2>&1)"; rc=$?
+assert_eq "$rc" "0" "IL-16 worker"
+assert_contains "worker view
+CANNOT BE CLOSED: il16-stuck — " "$out" "IL-16 worker"
+rm -f "$tmp/ops/lanes/il16-stuck.md" "$tmp/ops/lanes/il16-unfenced-ok.md"
+
+# ---- IL-17. a seat id that matches no job directory is named ------------------
+# An open lane naming "Seat `x [79efd8]`, busy" claims ownership nobody can check
+# when no job directory starts with that id. A full job id and a prefix of one
+# both resolve; a bracketed hex on a line that names no seat is not a seat claim.
+mkdir -p "$tmp/jobsA/aaaa1111" "$tmp/jobsB/cccc3333"
+cat > "$tmp/ops/lanes/il17-seats.md" <<'EOF'
+---
+lane: il17-seats
+status: open
+objective: carry three seat claims
+---
+- one file. Seat `ghost-seat [79efd8]`, busy.
+- two file. Seat `real-seat [aaaa1111]`, busy.
+- three file. Seat `prefix-seat [cccc33]`, busy.
+- a commit [deadbeef] with no owner word.
+- my own seat row read `quoted-seat [eeee55]` against job `aaaa1111`.
+- a seat row `lost-seat [ffff66]` against job `99999999`, which no root carries.
+EOF
+out="$(CLAUDE_OPS_JOB_ROOTS="$tmp/jobsA:$tmp/jobsB" bash "$SCRIPT" 2>&1)"; rc=$?
+assert_eq "$rc" "0" IL-17
+assert_contains "SEAT ID MATCHES NO JOB: il17-seats[79efd8] il17-seats[ffff66] — " "$out" IL-17
+assert_missing "[aaaa1111]" "$out" "IL-17 full job id resolves"
+assert_missing "[cccc33]" "$out" "IL-17 job id prefix in a second root resolves"
+assert_missing "[deadbeef]" "$out" "IL-17 a line naming no seat is ignored"
+assert_missing "[eeee55]" "$out" "IL-17 a label paired with a resolving job id is checkable"
+assert_contains "il17-seats[ffff66]" "$out" "IL-17 a label paired with a job id that does not resolve is named"
+out="$(CLAUDE_HANDOFF_LANE=il17-seats CLAUDE_OPS_JOB_ROOTS="$tmp/jobsA:$tmp/jobsB" bash "$SCRIPT" 2>&1)"; rc=$?
+assert_eq "$rc" "0" "IL-17 worker"
+assert_contains "SEAT ID MATCHES NO JOB: il17-seats[79efd8]" "$out" "IL-17 worker"
+# With no job root to resolve against, nothing is judged and nothing is flagged.
+out="$(CLAUDE_OPS_JOB_ROOTS="$tmp/no-such-root" bash "$SCRIPT" 2>&1)"; rc=$?
+assert_eq "$rc" "0" "IL-17 no roots"
+assert_contains "il17-seats [open]" "$out" "IL-17 no roots still lists the lane"
+assert_missing "SEAT ID MATCHES NO JOB" "$out" "IL-17 no roots flags nothing"
+rm -f "$tmp/ops/lanes/il17-seats.md"
+
+# ---- IL-18. a DECIDED lane is listed in its own group, ahead of the rest -----
+# `decided` means the owner has answered and the lane is still open, because
+# somebody has to build the answer. Those are the two most different rows the
+# ledger holds -- one is waiting on an answer that does not exist, the other is
+# waiting on nothing but a start -- and the old listing printed them as one
+# undifferentiated block, so the startable row could be found only by reading
+# every objective.
+#
+# The fixture carries ONE of each, so neither group can pass by swallowing the
+# other: an implementation that printed every open lane under both headings, or
+# under either one, fails a row here.
+cat > "$tmp/ops/lanes/il18-decided.md" <<'EOF'
+---
+lane: il18-decided
+status: decided — the answer is in docs/design-decisions.md Q11
+objective: build the thing the answer describes
+---
+EOF
+cat > "$tmp/ops/lanes/il18-waiting.md" <<'EOF'
+---
+lane: il18-waiting
+status: open
+objective: still waiting on an answer nobody has given
+---
+EOF
+RUN
+assert_eq "$rc" "0" IL-18
+assert_contains "Decided, nobody building it yet (1) — the answer exists and the work has not started:" "$out" IL-18
+assert_contains "il18-decided [decided]: build the thing the answer describes" "$out" IL-18
+assert_contains "il18-waiting [open]: still waiting on an answer" "$out" IL-18
+# Only the status's FIRST TOKEN prints, here as everywhere: the tail naming
+# where the answer lives is a human's note, and the board is what reads it.
+assert_missing "il18-decided [decided — " "$out" IL-18
+# THE DECIDED ROW IS NOT IN THE OTHER GROUP, and the OTHER row is. Asserting
+# each row is somewhere in the output passes for a listing that printed every
+# open lane under both headings, which is the misreport this listing exists to
+# prevent -- so the claim is made per SECTION. It is made that way rather than
+# by counting rows because the fixture directory ACCUMULATES across the cases
+# above (IL-14 alone leaves four lanes behind), so any count written here is a
+# claim about its neighbours and reddens when one of them is edited.
+# section <heading prefix> -> the rows of that section only
+section() { printf '%s' "$out" | awk -v h="$1" '
+  index($0, h) == 1 { inside = 1; next }
+  inside && /^[^-]/ { inside = 0 }
+  inside { print }
+'; }
+il18_dsec="$(section "Decided, nobody building it yet")"
+il18_osec="$(section "Open, no session on it")"
+assert_contains "il18-decided" "$il18_dsec" "IL-18 decided row is in the decided section"
+assert_missing  "il18-waiting" "$il18_dsec" "IL-18 the waiting row is NOT in the decided section"
+assert_contains "il18-waiting" "$il18_osec" "IL-18 the waiting row is in the no-session section"
+assert_missing  "il18-decided" "$il18_osec" "IL-18 the decided row is NOT in the no-session section"
+# ...and the ORDER, which is not layout: this listing is CAPPED and the cap
+# drops rows off the tail, so what survives truncation is decided here.
+il18_dc="$(printf '%s' "$out" | grep -n '^Decided, nobody building it yet' | head -1 | cut -d: -f1)"
+il18_ns="$(printf '%s' "$out" | grep -n '^Open, no session on it' | head -1 | cut -d: -f1)"
+[ -n "$il18_dc" ] && [ -n "$il18_ns" ] && [ "$il18_dc" -lt "$il18_ns" ] || {
+  echo "FAIL[IL-18]: the decided section must come FIRST (decided at line ${il18_dc:-absent}, no-session at line ${il18_ns:-absent})"; fail=1; }
+# A decided value carrying a TAIL draws no complaint. This is the negative
+# control for the next assertion: without it, a complaint fired on every
+# decided lane would read exactly like the check working.
+assert_missing "DECIDED, BUT NAMING NO DECISION" "$out" "IL-18 a named decision is not a complaint"
+
+# ...and a `decided` lane whose tail names nothing IS named. The row tells a
+# reader an answer exists and not where, which is a dead end rather than
+# startable work, so it is a complaint in the same place as the other lane-file
+# defects. The em-dash-and-nothing shape is included because it LOOKS annotated.
+cat > "$tmp/ops/lanes/il18-bare.md" <<'EOF'
+---
+lane: il18-bare
+status: decided
+objective: an answer exists and this file does not say where
+---
+EOF
+printf -- '---
+lane: il18-dash
+status: decided --
+objective: stopped at the dash
+---
+' > "$tmp/ops/lanes/il18-dash.md"
+RUN
+assert_eq "$rc" "0" "IL-18 bare"
+assert_contains "DECIDED, BUT NAMING NO DECISION: il18-bare il18-dash — " "$out" "IL-18 bare"
+assert_contains "il18-bare [decided]:" "$out" "IL-18 bare is still listed"
+assert_contains "Decided, nobody building it yet (3)" "$out" "IL-18 bare is still decided"
+
+# THE WORKER VIEW'S COUNT COVERS THEM. "Other open lanes: N" is a population,
+# and a new group that the total forgot would undercount it silently -- there is
+# no row to be missing, only a number that is wrong.
+# The expected number is DERIVED from the coordinator view this same fixture
+# produces -- every lane row it prints, less the worker's own dispatched lane --
+# so the case states the invariant rather than a constant that the fixtures
+# above would move. It is read from $out BEFORE the worker run overwrites it.
+RUN
+il18_rows="$(printf '%s' "$out" | grep -c '^- ' | tr -d ' ')"
+out="$(CLAUDE_HANDOFF_LANE=HANDOFF-flux-11111111 bash "$SCRIPT" 2>&1)"; rc=$?
+assert_eq "$rc" "0" "IL-18 worker"
+assert_contains "Other open lanes: $((il18_rows - 1))" "$out" "IL-18 worker"
+# ...and the control that the derivation is not vacuous: the decided lanes are
+# really inside that population, so a total that had forgotten the new group
+# would give a smaller number than this.
+[ "$il18_rows" -ge 4 ] || { echo "FAIL[IL-18 worker]: the fixture printed only $il18_rows lane rows, so the population claim asserts nothing"; fail=1; }
+rm -f "$tmp/ops/lanes/il18-decided.md" "$tmp/ops/lanes/il18-bare.md" "$tmp/ops/lanes/il18-dash.md" "$tmp/ops/lanes/il18-waiting.md"
+
+# ...and with no decided lane left, the group is ABSENT rather than printed
+# empty. A heading that always appears is a heading nobody reads.
+RUN
+assert_eq "$rc" "0" "IL-18 quiet"
+assert_missing "Decided, nobody building it yet" "$out" "IL-18 quiet"
+assert_missing "DECIDED, BUT NAMING NO DECISION" "$out" "IL-18 quiet"
+
 [ "$fail" = 0 ] && echo "PASS: inject-ops-lanes" || exit 1

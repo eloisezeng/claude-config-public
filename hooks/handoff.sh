@@ -188,6 +188,28 @@ done_check_read() {
   [ "$_dcn" = 0 ] && return 0
   DONE_CHECK_CMD="$(head -c "$DONE_CHECK_SCAN_BYTES" "$1" 2>/dev/null \
                     | sed -n 's/^done-check:[[:blank:]]*//p' | head -1 | tr -d '\015')" || DONE_CHECK_CMD=""
+  # A YAML BLOCK SCALAR is not a command. The documented format is one line, and
+  # a lane owner writing the check across several lines reaches for YAML's
+  # `done-check: |` without thinking about it — at which point the value on the
+  # `done-check:` line is the single character `|`, which this function happily
+  # returns and `eval` then reports as `syntax error near unexpected token '|'`.
+  # That message names neither the lane nor the real problem, and the close that
+  # follows says the objective is NOT met, which is a statement about work that
+  # was never examined. Measured on a private project's lane, whose
+  # check passed by hand, with a control, in the same minute the close refused.
+  #
+  # Refusing here rather than reading the indented block is deliberate: a block
+  # the tool silently joined could change meaning (a `&&` chain is not the same
+  # command as newline-separated lines), and the lane owner is the only one who
+  # knows which was meant.
+  case "$DONE_CHECK_CMD" in
+    '|' | '|-' | '|+' | '>' | '>-' | '>+')
+      printf 'handoff: %s declares its done-check as a YAML block scalar (done-check: %s), and only a single-line `done-check: <command>` is supported.\n' "$1" "$DONE_CHECK_CMD" >&2
+      printf 'handoff: join it into ONE line, chaining with && so a failing step still fails the check. Nothing about the work has been examined.\n' >&2
+      DONE_CHECK_CMD=""
+      return 1 ;;
+  esac
+
   # Strip Markdown code formatting around the command. A handoff file is MARKDOWN
   # and the documented format is bare, so a lane owner writing `` `cmd` `` is the
   # likely mistake rather than the unlikely one — and it is the WORST possible
@@ -606,16 +628,87 @@ close_lane() {
   # the step that gets skipped, and the lane then reads open in its own file
   # for as long as anybody looks. Two candidates, because a lane is dispatched
   # either from its lane file or from a handoff elsewhere while a lane file of
-  # the same name sits in lanes/; each is touched only if it SAYS it is this
-  # lane. A handoff with no front matter is not a lane file and is left alone.
+  # the same name sits in lanes/. A handoff with no front matter is not a lane
+  # file and is left alone.
+  #   Each candidate is checked against the identity that FOUND it. The first
+  # is the file the record names, and the dispatcher made this lane's key FROM
+  # that path (lane_key of the resolved path, stored as handoff=), so it is this
+  # lane's file exactly when lane_key of it reproduces the key. Its own `lane:`
+  # line is the HUMAN name and is never the key -- the key carries a hash suffix
+  # and a basename cut to 48 -- so comparing the two skipped the file on every
+  # ordinary dispatch (measured 2026-11-18: 16 of 17 records suffixed, 9 lanes
+  # closed in their record and open in their file). A PATH IS NOT A FILE, so
+  # that identity is not enough on its own: the file at that path can be
+  # replaced by another lane's file while the dispatch is open, and the
+  # dispatch therefore also recorded the file's own `lane:` value, which has
+  # to still match (lane_file_key, below). The second candidate is found by
+  # NAME, so only its `lane:` line can say it is this lane. A lane file
+  # skipped on identity is named on stdout, with both keys, because a silent
+  # skip is how the nine went unnoticed.
   if [ "$LANE_STATUS_LOADED" = 1 ]; then
     rec_read "$_cl_rec" handoff || true; _cl_lf1="$REC_VAL"
     _cl_lf2="$OPS_DIR/lanes/$_cl_lane.md"
     [ -n "$_cl_lf1" ] && [ "$_cl_lf1" -ef "$_cl_lf2" ] && _cl_lf2=""
     for _cl_lf in "$_cl_lf1" "$_cl_lf2"; do
       [ -n "$_cl_lf" ] && [ -f "$_cl_lf" ] || continue
-      lane_file_read "$_cl_lf" "$CLOSE_SCAN_BYTES" || continue
-      [ "$LANE_FM_LANE" = "$_cl_lane" ] || continue
+      if ! lane_file_is_lane_file "$_cl_lf"; then
+        printf '  left %s as it was: its front matter carries no `lane:` line with a `status:` line or a closing --- to put one under, so a status written here would either invent a lane file or land at the end of prose — every listing still reads this file as open work, so repair its front matter and re-run --close\n' "$_cl_lf"
+        continue
+      fi
+      if ! lane_file_read "$_cl_lf" 0; then
+        printf '  left %s as it was: it stopped being readable between the check and the read, so nothing here knows whose file it is\n' "$_cl_lf"
+        continue
+      fi
+      if [ "$_cl_lf" = "$_cl_lf1" ]; then
+        _cl_key="$(lane_key "$_cl_lf1" 2>/dev/null)" || _cl_key=""
+        if [ "$_cl_key" != "$_cl_lane" ]; then
+          printf '  left %s as it was: the record names it, but its path gives lane key %s, not %s\n' "$_cl_lf" "${_cl_key:-<none>}" "$_cl_lane"
+          continue
+        fi
+        # The path reproduces the key, and a PATH IS NOT A FILE: the dispatch
+        # recorded this file's own `lane:` value (tagged, see lane_file_key at
+        # the dispatch site), so a DIFFERENT lane file that has taken that path
+        # since is refused rather than closed. An absent value is a record
+        # written before the field existed and keeps path identity alone; a
+        # value in neither shape is a hand-edited record and fails CLOSED,
+        # because nothing here can then prove whose file this is.
+        #
+        # RESIDUAL, accepted and not closed here: the identity is checked and
+        # then the file is written, so a replacement landing BETWEEN the two is
+        # still written (Codex review, finding 3). Closing that would need an
+        # ownership protocol over the lane file, and the actor who actually
+        # replaces these files is a human in an editor, who takes no lock --
+        # the window is the microseconds between one `awk` and one `mv`.
+        # rec_read returns non-zero only when the RECORD could not be read, and
+        # an absent key is a successful read of an empty value — so the return
+        # code is the only thing separating "this record predates the field"
+        # from "this read did not happen", and `|| true` made both the legacy
+        # arm. The failing side is not reachable from a fixture, because the
+        # same record was read successfully three statements above; it is here
+        # so that a record deleted mid-close refuses rather than falls through.
+        if ! rec_read "$_cl_rec" lane_file_key; then
+          printf '  left %s as it was: its dispatch record %s could not be read for the recorded lane identity, so nothing here can prove the file at that path is still this lane\n' "$_cl_lf" "$_cl_rec"
+          continue
+        fi
+        case "$REC_VAL" in
+          '') : ;;
+          lane:*)
+            _cl_fk="${REC_VAL#lane:}"
+            if [ "$_cl_fk" != "$LANE_FM_LANE" ]; then
+              printf '  left %s as it was: the record names it, but its lane: line says %s where the dispatch recorded %s — another lane file holds that path now\n' "$_cl_lf" "${LANE_FM_LANE:-<empty>}" "${_cl_fk:-<empty>}"
+              continue
+            fi ;;
+          none)
+            printf '  left %s as it was: the record names it, but that path held no lane file at dispatch and its lane: line now says %s — another lane file holds that path now\n' "$_cl_lf" "${LANE_FM_LANE:-<empty>}"
+            continue ;;
+          *)
+            printf '  left %s as it was: its dispatch record carries a lane_file_key in no readable shape (%s), so nothing here can prove the file at that path is still this lane\n' "$_cl_lf" "$REC_VAL"
+            continue ;;
+        esac
+      elif [ "$LANE_FM_LANE" != "$_cl_lane" ]; then
+        printf '  left %s as it was: its lane: line says %s, not %s\n' "$_cl_lf" "$LANE_FM_LANE" "$_cl_lane"
+        continue
+      fi
       lane_file_set_status "$_cl_lf" "$_cl_disp — closed $(date +%Y-%m-%d) by handoff.sh --close" || die "--close: the disposition is recorded in $_cl_rec but the lane's own file $_cl_lf could not be given its status line — the lane is still open; make the file writable and re-run --close to finish, because a lane closed in its record and open in its file is listed as open work by every session that starts"
     done
   fi
@@ -882,6 +975,15 @@ notify() { # $1=short message
     [ "$CLAUDE_HANDOFF_NOTIFY_DEBUG" = "fail" ] && return 1
     return 0
   fi
+  # The desktop banner is OPT-IN (2026-11-14, the user: "i don't want to be notified of handoffs
+  # either (since there's nothing for me to do)"). A finished successor, a closed lane, a re-armed
+  # or degraded watchdog are all the machinery's business; a successor that truly needs her
+  # already reaches her through Claude Code's own agent_needs_input notification
+  # (notification-event.sh). The log line above stays the durable record of every alert, and
+  # returning 0 marks the alert delivered so the watch loop does not retry it every poll.
+  # Re-enable with: touch ~/.claude/.enable-handoff-notif   (CLAUDE_HANDOFF_NOTIF_SENTINEL relocates
+  # it, so the test suite can exercise the real sink without writing into the real home.)
+  [ -f "${CLAUDE_HANDOFF_NOTIF_SENTINEL:-$HOME/.claude/.enable-handoff-notif}" ] || return 0   # CLAIM:d — filetest on the local opt-in sentinel; an unreadable home reads as absent, which errs QUIET: the log line above is the record
   # Bounded at the BACKEND, not around `notify` itself: the test-seam line and the
   # `logline` above go to the CALLER's stdout, and wrapping the whole function
   # would redirect them into timed_to_file's output file instead. A wedged GUI
@@ -3692,6 +3794,30 @@ This work is lane $LANE in the operational ledger (~/.claude/ops/ — read its R
   fi
   rec_put "$REC" cwd "$CWD_ABS" || die "$_recfail"
   rec_put "$REC" handoff "$FILE_ABS" || die "$_recfail"
+  # CANDIDATE-1 IDENTITY, recorded HERE because only the dispatch can observe
+  # it. `--close` writes the lane's status into the file this record names, and
+  # it authorizes that write by the dispatcher's own identity: lane_key of that
+  # path reproduces the lane key. A path is not a file, though — replace the
+  # file at that path with ANOTHER lane's file while the dispatch is open and
+  # the path still hashes to this key, so the close would stamp a disposition
+  # onto unrelated open work and hide it from every listing (Codex review of
+  # 6092eb8..4df3a0d, finding 2; pinned by SL-14c). The file's OWN `lane:` value
+  # is therefore recorded now and required to still match at close time.
+  #   THE VALUE IS TAGGED, because the record reader cannot tell a key that is
+  # ABSENT from one holding an empty string (`rec_get_raw` prints nothing and
+  # succeeds for both), while a lane file's `lane:` value may legitimately BE
+  # empty. So the fact is written as `lane:<value>` when the path held a lane
+  # file and the one word `none` when it did not, and an absent key means a
+  # record written before this field existed -- three states, three readings,
+  # none of them guessed. An old record falls back to path identity alone
+  # rather than refusing every lane dispatched before today.
+  if [ "$LANE_STATUS_LOADED" = 1 ]; then
+    if lane_file_is_lane_file "$FILE_ABS" && lane_file_read "$FILE_ABS" 0; then
+      rec_put "$REC" lane_file_key "lane:$LANE_FM_LANE" || die "$_recfail"
+    else
+      rec_put "$REC" lane_file_key none || die "$_recfail"
+    fi
+  fi
   rec_put "$REC" objective "$OBJ" || die "$_recfail"
   # LANE REGISTRATION — the discoverability half of the 2026-08-31 decision.
   # Fail-closed like every record write: a dispatched successor that a

@@ -62,6 +62,14 @@ Re-verified on **the user's Mac** 2026-08-17 against `~/.codex/models_cache.json
 > profile set, so never carry a routing flag from one machine's notes to another.
 >
 > Measured differences seen so far:
+> - **the user's Mac** (ChatGPT auth, CLI 0.153.2), re-measured live **2026-11-19** with a one-word
+>   prompt per tier: **only the `gpt-5.6` family answers.** `gpt-5.6-sol`, `gpt-5.6-terra` and
+>   `gpt-5.6-luna` all return rc=0. `gpt-6.2-sol`, `gpt-6-sol` and `gpt-6-luna` are all PRESENT in
+>   `~/.codex/models_cache.json` and all return `400 invalid_request_error ... model_not_found`:
+>   "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account." So the
+>   catalog now lists three generations this account cannot use, which is the strongest form yet of
+>   this section's own warning — trust a live probe, not the listing. No `~/.codex/*.config.toml`
+>   profiles exist, so every `-p` route is refused by the launcher with rc 2.
 > - **the user's Mac** (ChatGPT auth, CLI 0.146.0): all three 5.6 tiers present. `-p sol` runs
 >   `gpt-5.6-sol` at `high` — verified live 2026-08-17, not read from the catalog.
 > - **deathstrxder's Windows machine** (different ChatGPT account, CLI 0.147.0): `-m gpt-5.6-sol`
@@ -176,6 +184,7 @@ Since the parallel-lens panel runs three reviews at once, shared paths are the n
 This is now enforced — the launcher takes an `mkdir` lock on each path and refuses a second run aimed at either, and refuses outright if the two paths are the same file.
 `CC_ARC` / `CC_TRACK` / `CC_ROUND` in the environment also count, and the arc defaults to `$CLAUDE_JOB_DIR/tmp`; `--one-off` is for a single call outside any arc (the `codex-opinion` skill uses it).
 An attributed launch re-executes itself under `loop.py run`, which ledgers it in `<arc>/jobs.jsonl`, takes the tree lock, and refuses (rc 6) while the previous round of that track is unclosed or has a TRIGGERED lever nobody has dispositioned — see "Keeping the loop short".
+**Closing that round refuses in turn until EVERY finding in it carries an outcome** (`loop.py close-round` names the ones that do not; record each with `loop.py finding record --track T --round N --id '<lens job name>#<index in that verdict's findings array>' --severity … --file … --line-start … --line-end … --outcome 'fixed|reviewer was wrong|intentional|didn't matter|deferred|not reachable' --note …`). So the chain a later panel actually waits on is **outcome per finding → close-round → gate**, and a session that fixed everything and recorded nothing cannot launch the next panel. Budget it at fix time rather than discovering it when the panel is due: measured 2026-11-14, a three-lens round's 13 findings had to be recorded one call at a time before panel 2 could start.
 The version handshake is a fail-closed session refresh: when this review policy changes, increment
 the version in both files. A session holding old instructions cannot launch another round; the
 launcher tells it to re-read this file and acknowledge the current version. It cannot alter a
@@ -424,6 +433,11 @@ A range is converged only when reviewed by the party that did **not** write it: 
 So on a mixed branch, step 7's Codex pass **cannot** be the verdict for the whole diff — it covers only the Claude-authored ranges, and a Claude review artifact must cover each Codex-authored range.
 Treat a Codex verdict over its own range as no verdict at all; that is the one substitution that turns the entire loop into theatre.
 
+**SCHEDULE that Claude review BEFORE the merge, not at close-round after it.**
+`close-round` is the gate that NOTICES an unreviewed Codex range, and it runs after the branch has already landed, so a plan whose tasks are Codex-authored must name the Claude review of each such range as a numbered step of the plan itself, sitting between the last `--write` and the project's merge gate.
+Record the range with `loop.py range` as each task ends and launch the review lens against that sha straight away: the micro-review reads a COMMITTED sha, so it costs no serial wall-clock against the remaining tasks.
+A round that discovers at close time that a Codex range was never reviewed has two bad options left — merge unreviewed, or review a commit that is already on the default branch — and the second one still shipped first (measured 2026-11-25, arc a private project's id: eight Codex `--write` tasks reached a merge with their Claude review scheduled only at close-round).
+
 **The ledger must be complete, or it proves nothing.** Before converging, check it against `git rev-list $BASE..$HEAD_SHA`: every commit is claimed by exactly one range — no gaps, no overlaps. Review fixes, cleanup commits, merge and conflict resolutions are commits too and need an author like any other; they are the ones that habitually go unrecorded and then inherit the wrong reviewer by default. A commit that no range claims is unreviewed by construction, whatever the round said. If a single commit genuinely has mixed authorship, split it or re-review the whole of it with the party that wrote neither half.
 
 ## Review rounds: parallel lenses, and who writes the fix
@@ -665,6 +679,7 @@ The bill was never the scoped run; it was the whole-project repeat.
 
 **Every finding of a round owes exactly ONE recorded outcome, and `close-round` refuses without it.**
 This is new machinery and it will stop your round if you have not read this paragraph: `python3 "$SKILL/loop.py" close-round` now derives the round's finding set from the verdict files its own review jobs wrote — a finding's id is `<lens job name>#<index in that verdict's findings array>` — and refuses to close while any of them has no row in `<arc>/outcomes.jsonl`.
+**THE JOB NAME IS NOT THE TRACK**: an attributed launch that passes no `--name` is named `<track>-r<round>`, so the ids of a three-lens round 1 are `correctness-r1#0`, `lifecycle-timing-r1#2` and so on — never `correctness#0`. Recording the bare track spelling writes rows that close nothing: `close-round` reports them as `N outcome row(s) name no finding this round reported`, keeps them, and still refuses with `N of N finding(s) carry no outcome` naming the real ids, so read THOSE ids out of the refusal and re-record (measured 2026-11-14: 18 findings recorded twice over for want of one suffix).
 File each one with
 
 ```bash

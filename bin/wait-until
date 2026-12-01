@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Wait for a condition, with a deadline it cannot outlive.
+#
+#   wait-until --label="CI run 123" --timeout=1800 --interval=20 -- gh-axi run view 123 --json status --jq '.status=="completed"'
+#
+# Exit 0 the first time the command exits 0. Exit 3 when the deadline passes, naming the label, the
+# elapsed time, how many times the predicate ran, and the last exit code. Exit 2 on a usage error.
+#
+# WHY THIS EXISTS. On 2026-11-14 a `ps` sweep found three hand-written `until ...; do sleep 20; done`
+# loops alive for 11, 15 and 17 days, every one of them waiting on an artifact that its own dead
+# session was the only possible writer of. One polled the GitHub API every 20 seconds for 17 days,
+# which is roughly 75,000 calls. Nothing was wrong with any individual loop; the shape has no
+# deadline, so a condition that never comes true is indistinguishable from one that has not come
+# true yet, for ever. A deadline makes the common case self-correcting with no cleanup at all.
+#
+# THE HARD CAP IS THE POINT. --timeout is clamped to 4 hours and the clamp says so out loud, so a
+# caller cannot arm a multi-day wait even by passing one. That number is chosen against the
+# auditor's kill floor: hooks/orphan-watcher-audit.mjs only ever kills a loop at least 6 hours old,
+# so a wait armed through this helper can never reach it, and the loops that auditor finds are
+# exactly the ones that bypassed this helper.
+#
+# THE PREDICATE RUNS FIRST, before any sleep. A condition that is already true returns at once.
+# Measured elsewhere in this repo: run-codex.sh's blind `sleep "$POLL"` billed a full poll interval
+# to every child that had already exited, which cost one suite 302 seconds of pure sleeping.
+#
+# A LOOP MULTIPLIES ITS PREDICATE'S SIDE EFFECTS by the number of evaluations. On expiry this
+# prints the count for exactly that reason, so a predicate that fetches, writes or spends shows its
+# own bill rather than hiding inside a wait that merely "did not finish".
+set -u
+
+HARD_CAP=14400          # 4 hours, in seconds. Not overridable; see the note above.
+TIMEOUT=3600
+INTERVAL=20
+LABEL=""
+VERBOSE=0
+
+die() { printf 'wait-until: %s\n' "$1" >&2; exit 2; }
+
+CMD=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) shift; CMD=("$@"); break ;;
+    --timeout=*)  TIMEOUT="${1#*=}" ;;
+    --interval=*) INTERVAL="${1#*=}" ;;
+    --label=*)    LABEL="${1#*=}" ;;
+    --timeout)  [ "$#" -ge 2 ] || die "--timeout needs a value";  TIMEOUT="$2";  shift ;;
+    --interval) [ "$#" -ge 2 ] || die "--interval needs a value"; INTERVAL="$2"; shift ;;
+    --label)    [ "$#" -ge 2 ] || die "--label needs a value";    LABEL="$2";    shift ;;
+    -v|--verbose) VERBOSE=1 ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    -*) die "unknown option '$1'" ;;
+    *) CMD=("$@"); break ;;
+  esac
+  shift
+done
+
+[ "${#CMD[@]}" -gt 0 ] || die "no command to wait on (put it after --)"
+case "$TIMEOUT" in (''|*[!0-9]*) die "--timeout must be whole seconds, got '$TIMEOUT'" ;; esac
+case "$INTERVAL" in (''|*[!0-9]*) die "--interval must be whole seconds, got '$INTERVAL'" ;; esac
+[ "$TIMEOUT" -gt 0 ] || die "--timeout must be above zero"
+[ "$INTERVAL" -gt 0 ] || die "--interval must be above zero, or this busy-spins"
+
+# Name what the cap discarded, rather than silently honouring a different number than was asked for.
+if [ "$TIMEOUT" -gt "$HARD_CAP" ]; then
+  printf 'wait-until: --timeout=%s exceeds the %ss hard cap; waiting %ss instead\n' \
+    "$TIMEOUT" "$HARD_CAP" "$HARD_CAP" >&2
+  TIMEOUT="$HARD_CAP"
+fi
+# A sleep longer than the whole budget would make the deadline arrive after one nap.
+[ "$INTERVAL" -le "$TIMEOUT" ] || INTERVAL="$TIMEOUT"
+
+START="$(date +%s)"
+TRIES=0
+LAST=0
+while :; do
+  TRIES=$((TRIES + 1))
+  # Run the predicate on its own line and read its status immediately. Reading `$?` after an `if`
+  # block reads the status of the IF STATEMENT, which is 0 whenever the condition was false and
+  # there is no else -- so the expiry line reported "last exit 0" for a predicate exiting 1.
+  "${CMD[@]}" >/dev/null 2>&1
+  LAST=$?
+  if [ "$LAST" -eq 0 ]; then
+    [ "$VERBOSE" -eq 1 ] && printf 'wait-until: %s is true after %ss and %s check(s)\n' \
+      "${LABEL:-the condition}" "$(( $(date +%s) - START ))" "$TRIES"
+    exit 0
+  fi
+  NOW="$(date +%s)"
+  ELAPSED=$((NOW - START))
+  if [ "$ELAPSED" -ge "$TIMEOUT" ]; then
+    printf 'wait-until: GAVE UP on %s after %ss (%s checks, last exit %s, deadline %ss)\n' \
+      "${LABEL:-the condition}" "$ELAPSED" "$TRIES" "$LAST" "$TIMEOUT" >&2
+    exit 3
+  fi
+  # Never sleep past the deadline: the last nap is trimmed so expiry is reported on time.
+  REMAIN=$((TIMEOUT - ELAPSED))
+  NAP="$INTERVAL"
+  [ "$NAP" -gt "$REMAIN" ] && NAP="$REMAIN"
+  sleep "$NAP"
+done

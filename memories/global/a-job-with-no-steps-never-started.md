@@ -1,6 +1,6 @@
 ---
 name: a-job-with-no-steps-never-started
-description: A CI job that fails in seconds with steps:[] and no runner never ran — read its check-run ANNOTATION, because there is no log to fetch
+description: steps:[] splits on `status` — `pending` is a job QUEUED behind a concurrency group, while `completed` in seconds with no runner never ran, and its cause lives only in the check-run ANNOTATION because there is no log to fetch
 metadata:
   type: reference
 scope: global
@@ -30,13 +30,27 @@ The block is per-ACCOUNT, not per-repo: the same hour, `your-org/your-project` w
 failing identically across two unrelated branches. So the second branch you check
 can be in a different repository, and one confirmation covers every repo you own.
 
-**Three causes share this shape; separate them before reporting, because they
-need different actions.** *Billing* — every job everywhere, ~2s, no runner, and
-githubstatus.com reports operational. *A GitHub incident* — same shape, but
-githubstatus.com shows the Actions component degraded; wait rather than escalate.
-*A real failure* — the job carries a `runner_name` and burned real minutes; that
-is the only one that is about the code, and mistaking it for the other two hides
-a genuine red.
+**Read `status` FIRST, because it splits this shape in two and only one half is a
+problem at all.** `steps: []` with `status: "completed"` is the never-started
+class below. `steps: []` with **`status: "pending"` and `conclusion: null`** is a
+job that has not started YET — most often one **queued behind a `concurrency:`
+group** that a sibling run is holding. That is a queue, not a failure, and it
+needs patience rather than diagnosis. Measured 2026-11-24 on
+`your-org/your-other-project`: a deploy job read `pending` with zero steps for
+about four minutes while a sibling deploy held `deploy-group`, then ran normally.
+Settle it by listing the workflow's recent runs and looking for an `in_progress`
+sibling before calling anything stalled:
+
+    gh api "repos/<O>/<R>/actions/workflows/<file>/runs?per_page=6" \
+      --jq '.workflow_runs[]|{id,head_sha:.head_sha[0:12],status,conclusion,created_at}'
+
+**Then, among the `completed` ones, three causes share the shape; separate them
+before reporting, because they need different actions.** *Billing* — every job
+everywhere, ~2s, no runner, and githubstatus.com reports operational. *A GitHub
+incident* — same shape, but githubstatus.com shows the Actions component
+degraded; wait rather than escalate. *A real failure* — the job carries a
+`runner_name` and burned real minutes; that is the only one that is about the
+code, and mistaking it for the other two hides a genuine red.
 
 **Verify recovery on the runner, not on the rollup.** After the limit is raised,
 re-run and read the job records for an actual `runner_name: GitHub Actions <n>`.

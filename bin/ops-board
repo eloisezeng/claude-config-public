@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""ops-board — derive WHO IS OWED THE NEXT MOVE for every open lane in the
+operational ledger, from sources that move.
+
+The ledger records that a lane is open. It does not record which of four very
+different situations "open" is: a question waiting on its owner, engineering
+nobody has started, a lane a live seat is building right now, or work that was
+finished on the default branch and never written down. This script separates
+them, and says UNCLASSIFIED with a reason wherever no mechanical signal decides
+it -- which, measured on 2026-11-30, is most of the ledger. See
+docs/ops-board-spec.md for the decision table and the measured shares.
+
+TWO RULES THIS FILE OBEYS AND THAT A CHANGE MUST KEEP.
+
+1. It never writes in the lanes directory, and it never runs a lane's
+   `done-check:` command unless asked. A done-check is written to run from the
+   directory its lane was dispatched in and several of them fetch or build, so a
+   board that ran every one would multiply those side effects by the size of the
+   ledger.
+2. It never re-implements the ledger's own rules. "Which statuses mean closed"
+   and "how is a front matter read" live in hooks/lib/lane-status.sh and are
+   asked, once, through the shell. Live seats are read by calling
+   `handoff.sh --status`, which is the one seat reading on this machine; a
+   seat's `detail` is never read, because it is prose the seat writes about
+   itself and a board that read it would take its verdict from the party it is
+   judging.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from typing import NamedTuple, Optional, Sequence
+
+# ---------------------------------------------------------------------------
+# The classes. A, B, C, D, E are the board; UNCLASSIFIED is the honest answer.
+# ---------------------------------------------------------------------------
+
+CLASS_LABELS = {
+    "A": "needs the owner",
+    "B": "engineering now, unowned",
+    "C": "owned by a live seat",
+    "D": "decided, done or obsolete",
+    "E": "blocked on something external",
+    "UNCLASSIFIED": "no mechanical signal decides it",
+}
+BOARD_CLASSES = ("A", "B", "C", "D", "E", "UNCLASSIFIED")
+
+# A `needs:` value's FIRST TOKEN names the party, exactly as a `status:` value's
+# first token names the state; everything after it is a human's prose tail. Both
+# sets are lowercased before the comparison. `nobody` means the lane is startable.
+NOBODY_TOKENS = frozenset({"nobody", "none", "no-one", "noone", "nobody's"})
+
+# A status whose first token says the work is held outside the lane. Measured
+# 2026-11-30: `blocked` appears on exactly ONE of 356 open lanes, so this row is
+# a floor on class E and not the class itself -- `needs:` carries the rest.
+HELD_STATUS_TOKENS = frozenset({"blocked", "parked", "held", "waiting"})
+
+# A `needs:` first token naming a party OUTSIDE the work: a vendor, a bill, a
+# human's own hands. The set is CLOSED, and an unrecognised token is
+# unclassified rather than external -- a catch-all would make class E absorb
+# every typo, and E is the class nobody looks at again.
+EXTERNAL_PARTY_TOKENS = frozenset({"github", "anthropic", "google", "fly", "vendor",
+                                   "upstream", "apple", "stripe", "openai"})
+
+# The open statuses a reader of this ledger knows. Anything else is a spelling
+# defect, reported and never interpreted. Measured 2026-11-30: `resolved` (2
+# lanes) and a `state:` line in place of `status:` (5 lanes) are both live on
+# this machine, and both read as open work for ever.
+KNOWN_OPEN_STATUS_TOKENS = frozenset({"open", "decided"}) | HELD_STATUS_TOKENS
+
+# The status value this script's sibling writing rule introduces: the owner has
+# answered, and the lane stays OPEN because somebody still has to build the
+# answer. It must never join the ledger's closed set.
+DECIDED_STATUS_TOKEN = "decided"
+
+# Seat states, as `handoff.sh --status` prints them. The enum is not closed:
+# anything unknown is treated as NOT live, because reporting a lane as owned by a
+# seat that has gone is the error that makes a board lie.
+SEAT_WORKING = "working"
+SEAT_BLOCKED = "blocked"
+SEAT_NOT_LIVE = frozenset({"done", "failed", "killed", "retired", "gone"})
+
+# Files in the lanes directory that are NOT lanes. Measured 2026-11-30: 182 of
+# them against 669 lane files -- locks, watcher heartbeats and alert marks.
+NOT_A_LANE_SUFFIXES = (".dispatch", ".flock", ".lock")
+NOT_A_LANE_SUBSTRINGS = (".dispatch.watch.", ".dispatch.alert.", ".dispatch.flock")
+
+DECISION_ID_RE = re.compile(r"\b([DR]-\d{1,4})\b")
+PR_RE = re.compile(r"\bPR\s*#(\d{1,5})\b", re.IGNORECASE)
+NO_STATUS_LABEL = "NO-STATUS-LINE"
+
+
+# ---------------------------------------------------------------------------
+# The facts about one lane. EVERY FIELD IS REQUIRED and none has a default, so
+# that a new input cannot reach the decision as a silent None: adding a field
+# fails every construction site at once, in the test run, instead of failing one
+# production path later.
+# ---------------------------------------------------------------------------
+
+class DispatchFacts(NamedTuple):
+    session_id: Optional[str]
+    state: Optional[str]          # the record's own last `state=`
+    disposition: Optional[str]    # set once the lane was closed through handoff.sh
+    closed_at: Optional[str]
+    handed_onward_to: Optional[str]  # a sibling record naming this seat as its predecessor
+
+
+class LaneFacts(NamedTuple):
+    path: str
+    name: str
+    has_status: bool
+    status_raw: str
+    status_token: str             # lowercased first token, "" when there is no status line
+    closed: bool                  # the SHARED rule's answer, never re-derived here
+    needs_raw: Optional[str]
+    needs_token: Optional[str]    # lowercased first token of `needs:`
+    objective: str
+    pointer: str
+    dispatch: Optional[DispatchFacts]
+    seat_state: Optional[str]     # the LIVE state of dispatch.session_id, None if not listed
+    decisions_named: Sequence[str]
+    decisions_present: Sequence[str]   # of those, the ones the decisions file carries
+    prs_named: Sequence[str]
+    declares_done_check: bool
+
+
+class Verdict(NamedTuple):
+    cls: str
+    reason: str
+    evidence: str
+
+
+# ---------------------------------------------------------------------------
+# THE DECISION. One pure function, no IO, so that every row and the ORDER
+# between the rows can be tested and mutated without a lane, a seat or a
+# network. The order is part of the contract: an earlier row wins.
+# ---------------------------------------------------------------------------
+
+def classify(f: LaneFacts, owner_token: str) -> Verdict:
+    # 1. Closed is not a class. The caller filters these out; answering here as
+    #    well means a caller that forgets cannot silently show closed work.
+    if f.closed:
+        return Verdict("CLOSED", "the ledger's own closed-status rule", f"status: {f.status_raw}")
+
+    # 2. The owner has answered, and the answer's prose tail names where.
+    if f.status_token == DECIDED_STATUS_TOKEN:
+        return Verdict("D", "its status says the owner has decided it",
+                       f"status: {f.status_raw}")
+
+    # 3. A dispatch record carrying a disposition says the lane was CLOSED
+    #    through the one writer while its own file still reads open. The ledger's
+    #    README names that the worst state it has, so it is reported, never
+    #    repaired here.
+    if f.dispatch is not None and f.dispatch.disposition:
+        return Verdict("D", "its dispatch record records a disposition while its file reads open",
+                       f"disposition={f.dispatch.disposition}"
+                       + (f" closed_at={f.dispatch.closed_at}" if f.dispatch.closed_at else ""))
+
+    # 4. A live seat is building it. A seat that handed the work onward owns
+    #    nothing: the successor's record names it as its retired predecessor.
+    if (f.dispatch is not None and f.seat_state == SEAT_WORKING
+            and not f.dispatch.handed_onward_to):
+        return Verdict("C", "a live seat is working on it",
+                       f"seat {f.dispatch.session_id} state={f.seat_state}")
+
+    # 5. A live seat is BLOCKED on it. Whether it still owns the lane is written
+    #    only in its `detail`, which is not a verdict, so this is not guessed.
+    if f.dispatch is not None and f.seat_state == SEAT_BLOCKED:
+        return Verdict("UNCLASSIFIED",
+                       "a live seat is blocked, and what it waits on is written only in its "
+                       "detail, which this board does not read as a verdict",
+                       f"seat {f.dispatch.session_id} state={f.seat_state}")
+
+    # 6. VALIDATION, and it sits HERE on purpose: a live seat (rows 4-5) is a fact
+    #    about the world and stands whatever the file says, but every row below
+    #    reads the file's own fields, so a file whose status no reader can see
+    #    must not be handed a confident class by one of them.
+    if not f.has_status:
+        return Verdict("UNCLASSIFIED",
+                       "it carries no `status:` line, so no reader can see a status and every "
+                       "later rule would be reading a file the ledger cannot place",
+                       NO_STATUS_LABEL)
+    if f.status_token not in KNOWN_OPEN_STATUS_TOKENS:
+        return Verdict("UNCLASSIFIED",
+                       "its status is a spelling no reader of the ledger knows, so what it "
+                       "means is not derivable",
+                       f"status: {f.status_raw}")
+
+    # 7-9. The `needs:` line names the party who is owed the next move. An
+    #      UNRECOGNISED token is NOT a third party: a catch-all here would turn
+    #      every typo and every half-written line into a confident class E, and E
+    #      is the class nobody re-examines. Only a named party counts.
+    if f.needs_token is not None:
+        if f.needs_token == owner_token:
+            return Verdict("A", "its needs line names the owner", f"needs: {f.needs_raw}")
+        if f.needs_token in NOBODY_TOKENS:
+            return Verdict("B", "its needs line says nobody is owed a decision",
+                           f"needs: {f.needs_raw}")
+        if f.needs_token in EXTERNAL_PARTY_TOKENS:
+            return Verdict("E", "its needs line names a party outside the work",
+                           f"needs: {f.needs_raw}")
+        return Verdict("UNCLASSIFIED",
+                       f"its needs line begins `{f.needs_token}`, which is neither the owner, "
+                       f"nobody, nor a party this board knows",
+                       f"needs: {f.needs_raw}")
+
+    # 9. The status itself says the work is held outside the lane.
+    if f.status_token in HELD_STATUS_TOKENS:
+        return Verdict("E", "its status says the work is held", f"status: {f.status_raw}")
+
+    # 10. A decision id the lane names and the repository has recorded is a
+    #     MENTION, and a mention is not a disposition. It is equally the shape of
+    #     a lane citing a decision as background, a decision that answered one
+    #     sub-question, a decision that said to defer, a superseded decision, and
+    #     a lane with the whole build still ahead of it. The id is printed so a
+    #     human can follow it in one click; the class stays unclassified, exactly
+    #     as a named pull request does. Only `status: decided` makes a lane D,
+    #     because that is written by somebody who read the answer.
+    if f.decisions_named:
+        present = ", ".join(f.decisions_present) or "none of them"
+        return Verdict("UNCLASSIFIED",
+                       "it names a decision id, which says nothing about whether that decision "
+                       "answers THIS lane -- follow the id, or set `status: decided` once it does",
+                       f"names {', '.join(f.decisions_named)}; recorded at the read ref: {present}")
+
+    # 12. Nothing decides it. The reason names the signal that is absent, which
+    #     is also the argument for the writing rule that fills it.
+    missing = []
+    if f.needs_raw is None:
+        missing.append("no needs line")
+    if f.dispatch is None:
+        missing.append("no dispatch record")
+    if not f.has_status:
+        missing.append("no status line at all")
+    return Verdict("UNCLASSIFIED",
+                   "the owner-versus-engineering split is not derivable for this lane: "
+                   + ", ".join(missing),
+                   f"status: {f.status_raw or NO_STATUS_LABEL}")
+
+
+# ---------------------------------------------------------------------------
+# Reading the ledger. The front matter and the closed rule come from the shared
+# library through ONE shell call, so this file holds no second copy of either.
+# ---------------------------------------------------------------------------
+
+_READER = r'''
+set -u
+. "$1" || exit 3
+for p in "$2"/*; do
+  [ -f "$p" ] || continue
+  case "$p" in
+    *.dispatch|*.flock|*.lock|*.dispatch.watch.*|*.dispatch.alert.*) continue ;;
+  esac
+  lane_file_read "$p" 0 || continue
+  if lane_status_is_closed "$LANE_FM_STATUS"; then c=1; else c=0; fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$p" "$LANE_FM_HAS_STATUS" "$c" "$LANE_FM_STATUS" "$LANE_FM_LANE" \
+    "$LANE_FM_POINTER" "$LANE_FM_OBJECTIVE"
+done
+'''
+
+
+def read_lanes(lanes_dir: str, lane_status_lib: str) -> list[dict]:
+    """One bash call, so the closed rule and the front-matter reader are the
+    ledger's own and not a copy of them."""
+    out = subprocess.run(["bash", "-c", _READER, "_", lane_status_lib, lanes_dir],
+                         capture_output=True, text=True, timeout=120)
+    if out.returncode != 0:
+        raise SystemExit(f"ops-board: could not read the ledger through {lane_status_lib}: "
+                         f"exit {out.returncode}: {out.stderr.strip()[:400]}")
+    rows = []
+    for line in out.stdout.split("\n"):
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        rows.append({"path": parts[0], "has_status": parts[1] == "1", "closed": parts[2] == "1",
+                     "status": parts[3], "lane": parts[4], "pointer": parts[5],
+                     "objective": parts[6]})
+    return rows
+
+
+def first_token(value: str) -> str:
+    value = (value or "").strip()
+    if not value:
+        return ""
+    tok = value.split()[0]
+    return tok.strip(",.;:—-").lower()
+
+
+def read_needs(path: str) -> Optional[str]:
+    """The `needs:` line of the front matter. Read here rather than in the shared
+    library because the library's reader returns a fixed set of fields and
+    widening it would change what every other caller parses."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            fence = 0
+            for line in fh:
+                line = line.rstrip("\n")
+                if line.strip() == "---":
+                    fence += 1
+                    if fence >= 2:
+                        return None
+                    continue
+                if fence == 0 and not re.match(r"^[A-Za-z_][A-Za-z0-9_-]*:", line):
+                    return None
+                if line.startswith("needs:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        return None
+    return None
+
+
+def read_dispatch(path: str) -> Optional[dict]:
+    """`key=value` lines, appended, LAST WRITE WINS -- which is the record's own
+    rule, so a later `state=` is the state."""
+    rec_path = path + ".dispatch"
+    if not os.path.isfile(rec_path):
+        return None
+    rec: dict[str, str] = {}
+    try:
+        with open(rec_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if "=" in line:
+                    k, v = line.rstrip("\n").split("=", 1)
+                    rec[k] = v
+    except OSError:
+        return None
+    return rec
+
+
+def read_seats(handoff_sh: str, timeout: int) -> tuple[Optional[dict[str, str]], str]:
+    """Live seats, through the ONE seat reading. Returns (map id->state, note).
+
+    A None map means the seat registry could not be read, which is NOT the same
+    as no seat being live: every lane that depends on it then reports
+    UNCLASSIFIED rather than being quietly demoted to unowned."""
+    try:
+        out = subprocess.run([handoff_sh, "--status"], capture_output=True, text=True,
+                             timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"the seat listing could not be read ({type(exc).__name__})"
+    if out.returncode != 0:
+        return None, (f"`handoff.sh --status` exited {out.returncode}: "
+                      f"{(out.stderr or out.stdout).strip()[:200]}")
+    seats: dict[str, str] = {}
+    for line in out.stdout.split("\n"):
+        m = re.match(r"^([0-9a-f]{6,})\s+(\S+)", line.strip())
+        if m:
+            seats[m.group(1)] = m.group(2).lower()
+    return seats, f"{len(seats)} seat(s) listed"
+
+
+def read_decisions(repo: Optional[str], decisions_path: str, ref: str) -> tuple[set[str], str]:
+    """Decision ids recorded at the DEFAULT BRANCH'S TIP, never from a working
+    tree: a tree can be behind, dirty or on another branch."""
+    if not repo or not os.path.isdir(repo):
+        return set(), "no repository given, so no recorded decisions were read"
+    try:
+        out = subprocess.run(["git", "-C", repo, "show", f"{ref}:{decisions_path}"],
+                             capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return set(), f"the decisions file could not be read ({type(exc).__name__})"
+    if out.returncode != 0:
+        return set(), (f"{ref}:{decisions_path} could not be read "
+                       f"({(out.stderr or '').strip()[:120]})")
+    sha = subprocess.run(["git", "-C", repo, "rev-parse", "--short", ref],
+                         capture_output=True, text=True).stdout.strip() or ref
+    ids = set(DECISION_ID_RE.findall(out.stdout))
+    return ids, f"{len(ids)} decision id(s) read from {decisions_path} at {sha}"
+
+
+def repo_tokens(repo: Optional[str]) -> list[str]:
+    if not repo:
+        return []
+    base = os.path.basename(repo.rstrip("/"))
+    toks = {base, repo.rstrip("/")}
+    if "/" in repo and not repo.startswith("/"):
+        toks.add(repo.split("/")[-1])
+    return [t for t in toks if t]
+
+
+def in_population(text: str, fm_repo: Optional[str], toks: list[str]) -> Optional[str]:
+    """Which lanes belong to the asked-for repository. Measured 2026-11-30: a
+    `repo:` line exists on only 91 of 356 open lanes and is spelled three ways
+    (an absolute path, `owner/name`, and a bare name), so a front-matter match is
+    a minority of the population and a text match carries the rest. Returns the
+    REASON a lane is in, so the two sub-counts can be reported separately rather
+    than a single number hiding which rule did the work."""
+    if not toks:
+        return "no repository filter"
+    if fm_repo:
+        low = fm_repo.lower()
+        for t in toks:
+            if low == t.lower() or low.endswith("/" + t.lower()) or low.rstrip("/").endswith(
+                    os.sep + t.lower()):
+                return "its repo line"
+    for t in toks:
+        if len(t) >= 4 and re.search(r"\b" + re.escape(t) + r"\b", text, re.IGNORECASE):
+            return "its text names the repository"
+    return None
+
+
+def read_fm_key(path: str, key: str) -> Optional[str]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            fence = 0
+            for line in fh:
+                line = line.rstrip("\n")
+                if line.strip() == "---":
+                    fence += 1
+                    if fence >= 2:
+                        return None
+                    continue
+                if fence == 0 and not re.match(r"^[A-Za-z_][A-Za-z0-9_-]*:", line):
+                    return None
+                if line.startswith(key + ":"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        return None
+    return None
+
+
+def build_facts(rows: list[dict], seats: Optional[dict[str, str]], decided_ids: set[str],
+                toks: list[str], predecessors: dict[str, str]) -> tuple[list[LaneFacts], dict]:
+    facts: list[LaneFacts] = []
+    pop = {"its repo line": 0, "its text names the repository": 0, "no repository filter": 0}
+    for row in rows:
+        if row["closed"]:
+            continue
+        path = row["path"]
+        try:
+            text = open(path, encoding="utf-8", errors="replace").read()
+        except OSError:
+            text = ""
+        why_in = in_population(text, read_fm_key(path, "repo"), toks)
+        if why_in is None:
+            continue
+        pop[why_in] = pop.get(why_in, 0) + 1
+        rec = read_dispatch(path)
+        dispatch = None
+        seat_state = None
+        if rec is not None:
+            sid = rec.get("session_id")
+            dispatch = DispatchFacts(
+                session_id=sid,
+                state=rec.get("state"),
+                disposition=rec.get("disposition"),
+                closed_at=rec.get("closed_at"),
+                handed_onward_to=predecessors.get(sid) if sid else None,
+            )
+            if sid and seats is not None:
+                st = seats.get(sid)
+                seat_state = None if st in SEAT_NOT_LIVE else st
+        named = sorted(set(DECISION_ID_RE.findall(text)))
+        needs = read_needs(path)
+        facts.append(LaneFacts(
+            path=path, name=os.path.basename(path), has_status=row["has_status"],
+            status_raw=row["status"], status_token=first_token(row["status"]),
+            closed=row["closed"], needs_raw=needs,
+            needs_token=first_token(needs) if needs is not None else None,
+            objective=row["objective"], pointer=row["pointer"], dispatch=dispatch,
+            seat_state=seat_state, decisions_named=named,
+            decisions_present=[d for d in named if d in decided_ids],
+            prs_named=sorted(set(PR_RE.findall(text)), key=int),
+            declares_done_check=read_fm_key(path, "done-check") is not None,
+        ))
+    return facts, pop
+
+
+def spelling_complaints(rows: list[dict]) -> list[str]:
+    """Defects in the ledger the board can see but must not repair: the README
+    forbids mass-rewriting statuses to reconcile a file with its record."""
+    out = []
+    for row in rows:
+        if not row["has_status"]:
+            out.append(f"{os.path.basename(row['path'])}: no `status:` line, so no reader can "
+                       f"see a status and it is open work for ever")
+        elif first_token(row["status"]) not in (
+                "open", DECIDED_STATUS_TOKEN) and not row["closed"] \
+                and first_token(row["status"]) not in HELD_STATUS_TOKENS:
+            out.append(f"{os.path.basename(row['path'])}: status `{row['status'][:40]}` is a "
+                       f"spelling no reader knows, so it reads as open for ever")
+    return out
+
+
+def main(argv: Sequence[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="ops-board",
+        description="Derive who is owed the next move for every open lane.")
+    ap.add_argument("--repo", default=None,
+                    help="only lanes belonging to this repository (a path, `owner/name`, "
+                         "or a bare name); omitted means every lane")
+    ap.add_argument("--ops", default=os.path.expanduser("~/.claude/ops"),
+                    help="the operational ledger directory")
+    ap.add_argument("--lane-status-lib", default=None,
+                    help="path to lane-status.sh (the one closed rule)")
+    ap.add_argument("--handoff", default=None, help="path to handoff.sh (the one seat reading)")
+    ap.add_argument("--decisions", default="docs/design-decisions.md",
+                    help="the repository's recorded decisions, read at --ref")
+    ap.add_argument("--ref", default="origin/main",
+                    help="the ref the decisions are read at, never a working tree")
+    # The owner's NAME is not written into this file: the repository it lives in
+    # feeds a mirror that default-includes, so a personal name baked into a
+    # default would publish the moment the file is written.
+    ap.add_argument("--owner-token", default=os.environ.get("OPS_BOARD_OWNER", "owner"),
+                    help="the first token of a `needs:` line that means the owner is owed the "
+                         "next move; defaults to $OPS_BOARD_OWNER, else `owner`")
+    ap.add_argument("--seat-timeout", type=int, default=120)
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--no-seats", action="store_true",
+                    help="do not read live seats (every seat-dependent lane then reports "
+                         "UNCLASSIFIED rather than being demoted to unowned)")
+    args = ap.parse_args(argv)
+
+    here = os.path.dirname(os.path.realpath(__file__))
+    lib = args.lane_status_lib or os.path.join(here, "..", "hooks", "lib", "lane-status.sh")
+    lib = os.path.realpath(lib)
+    handoff = args.handoff or os.path.realpath(os.path.join(here, "..", "hooks", "handoff.sh"))
+    lanes_dir = os.path.join(args.ops, "lanes")
+    if not os.path.isfile(lib):
+        raise SystemExit(f"ops-board: the one closed-status rule is not at {lib}; refusing to "
+                         f"guess it")
+    if not os.path.isdir(lanes_dir):
+        raise SystemExit(f"ops-board: no lanes directory at {lanes_dir}")
+
+    rows = read_lanes(lanes_dir, lib)
+    if args.no_seats:
+        seats, seat_note = None, "live seats were not read (--no-seats)"
+    else:
+        seats, seat_note = read_seats(handoff, args.seat_timeout)
+    decided_ids, dec_note = read_decisions(args.repo, args.decisions, args.ref)
+
+    predecessors: dict[str, str] = {}
+    for row in rows:
+        rec = read_dispatch(row["path"])
+        if rec and rec.get("retired_predecessor") and rec.get("session_id"):
+            predecessors[rec["retired_predecessor"]] = rec["session_id"]
+
+    facts, pop = build_facts(rows, seats, decided_ids, repo_tokens(args.repo), predecessors)
+    verdicts = [(f, classify(f, args.owner_token.lower())) for f in facts]
+    counts = {c: 0 for c in BOARD_CLASSES}
+    for _, v in verdicts:
+        counts[v.cls] = counts.get(v.cls, 0) + 1
+
+    if args.json:
+        print(json.dumps({
+            "counts": counts,
+            "population": pop,
+            "sources": {"seats": seat_note, "decisions": dec_note, "ref": args.ref,
+                        "lane_status_lib": lib, "lanes": lanes_dir,
+                        "lane_files_read": len(rows),
+                        "closed": sum(1 for r in rows if r["closed"])},
+            "complaints": spelling_complaints([r for r in rows if not r["closed"]]),
+            "lanes": [{"name": f.name, "class": v.cls, "reason": v.reason,
+                       "evidence": v.evidence, "objective": f.objective,
+                       "prs_named": list(f.prs_named),
+                       "declares_done_check": f.declares_done_check} for f, v in verdicts],
+        }, indent=2, sort_keys=True))
+        return 0
+
+    print(f"Open lanes: {len(facts)}   (read {len(rows)} lane files, "
+          f"{sum(1 for r in rows if r['closed'])} of them closed)")
+    print(f"Seats: {seat_note}")
+    print(f"Decisions: {dec_note}")
+    if args.repo:
+        print("In this repository because of: "
+              + ", ".join(f"{k} {v}" for k, v in pop.items() if v))
+    for cls in BOARD_CLASSES:
+        group = [(f, v) for f, v in verdicts if v.cls == cls]
+        if not group:
+            continue
+        print(f"\n== {cls}. {CLASS_LABELS[cls]} ({len(group)})")
+        for f, v in sorted(group, key=lambda g: g[0].name):
+            print(f"  {f.name}")
+            print(f"      {v.reason}")
+            print(f"      evidence: {v.evidence}")
+            if f.prs_named:
+                print(f"      note: names PR #{', #'.join(f.prs_named)} "
+                      f"(a mention, which decides no class)")
+    complaints = spelling_complaints([r for r in rows if not r["closed"]])
+    if complaints:
+        print(f"\n== Defects in the ledger itself ({len(complaints)}) — reported, not repaired")
+        for c in complaints:
+            print(f"  {c}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

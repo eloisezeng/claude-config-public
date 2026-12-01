@@ -14,10 +14,26 @@ repairs both do nothing: `gh run rerun` replays the same stored payload and fail
 editing the body does not re-trigger the workflow at all, because a bare `pull_request:` with no
 `types:` defaults to `opened, synchronize, reopened` and **`edited` is not among them**.
 
+A re-run of the one failed job is not even an available route while the rest of the run is still
+going: `gh run rerun <run> --job <id>` answers `job <id> cannot be rerun`, so there is no way to
+spend one cheap job to test whether the payload refreshed.
 The cheap fix is to **close and reopen the pull request**: `reopened` is a default trigger type, it
 builds a fresh payload carrying the corrected body, it needs no force-push, and it leaves no empty
 commit in the history. Pushing a commit works too (`synchronize`), but only because the push is what
 mints the new payload — not because the commit changed anything the check reads.
+
+Two things make this red point at the wrong subsystem, both measured again on `your-other-project`
+PR #611 (2026-11-16).
+The gates live in a job whose FIRST real step is a **deploy-freeze read**, so the whole job reads as
+a freeze failure — on a repo where a freeze legitimately blocks merging, that is a stop rather than
+a parse bug, and the step list is the only thing that separates them (the freeze step was `success`
+and step 5 was the failure). And a SECOND body-reading gate sat behind the first as `skipped`, which
+means never evaluated: `Convergence:` demands a committed convergence artifact and **refuses `none`
+outright even though its own placeholder text offers `none`**, so repairing only the named failure
+surfaces a second gate needing an artifact that does not exist yet. Evaluate every such step by hand
+under its own condition before deciding what the red is — `[[a-jobs-first-failing-step-hides-the-steps-behind-it]]`.
+Where real content is owed anyway, prefer the push over close-and-reopen: it mints the fresh payload
+AND lands the work, whereas reopening mints the payload alone.
 
 Two traps sit beside this one.
 A rollup check can fail purely as a consequence: here the required `test + typecheck` reported

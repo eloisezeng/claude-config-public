@@ -42,3 +42,39 @@ So:
 Related: [[ops-lane-ledger]], [[act-on-fresh-state-anchor-by-identity]],
 [[shared-runbooks-reclaim-ownership-at-fire-time]],
 [[a-token-sanitizer-cannot-see-a-topic-leak]].
+
+A GREEN REVIEW IS CLEARANCE FOR ITS DIFF RANGE AND FOR NOTHING WIDER, which is the other
+half of the same gate. I finished a fix round whose purchased review returned `approve`
+with zero findings, and every mechanical gate on the pull request passed at once: checks
+green on the exact head, the head reviewed equal to the head pushed, no conflict, the
+full suite green on that commit, the deploy freeze reading `CLEAR`. The ledger grep for
+the ARTIFACT then returned an open lane whose pointer was the very production file the
+round had edited, holding a login-CSRF / session-fixation defect — a followed sign-in
+link established a session with no check that this browser asked for it — and ending
+"the finding is real and it needs the user's decision".
+
+That `approve` could not clear it, and the reason is structural rather than a judgement
+call: the verdict's reviewed range was two commits about one function, while the defect
+was older than that range and outside it, so the review was silent on it by construction.
+An `approve` scoped to two commits read as clearance for a 104-commit feature's
+authentication design is the mistake.
+
+What made it a GATE rather than a note was measuring whether the defect was already
+shipped. It was not: the feature's two files did not exist on `origin/main` at all, main
+was 0 commits ahead of the branch and 104 behind, so the merge was the act that would
+FIRST put the defect into production — and a push to that branch builds production. A
+defect already live is a reason to ship the fixes beside it; a defect not yet live makes
+your merge the irreversible act.
+
+So add to the act-time grep: ask what the verdict in your hand is a verdict ABOUT (its
+diff range, its subject), and ask whether the act ships something for the FIRST time. A
+hold you find this way is a gate failing, not timidity — and declining to merge on it is
+not blocking a green pull request on approval, which is forbidden; it is the gate list
+doing its job. State which gate failed, with the measurement, and put the decision in
+front of its owner with the remedies already costed.
+
+The same grep is owed BEFORE DIAGNOSING, not only before acting.
+Measured 2026-11-29: I met a one-in-nine end-to-end red, measured its rate on both sides over 18 alternating runs each, found the mechanism and shipped the fix — and only afterwards saw that `~/.claude/ops/lanes/your-extension-project-revisit-spec-reds-once-in-three-full-runs.md` had been open since the day before, naming the same spec file, the same assertion line and the same `host: null`, carrying a prior measurement (one red in three FULL runs, where mine was 2 of 18 in isolation) and two memories naming candidate mechanisms.
+That entry would not have handed me the answer, because its hypothesised cause was wrong, but it would have handed me the prior rate and the full-suite regime for free — and comparing the two is the only thing that revealed its cause was wrong at all, which is a fact the next reader of that lane needed.
+One `grep -ril '<the artifact's filename>' ~/.claude/ops/lanes/` before the first measurement is the whole cost.
+Related: [[a-briefs-cause-plus-wait-is-a-hypothesis-you-can-sit-inside]], [[one-poll-does-not-cover-a-sibling-artifact]].

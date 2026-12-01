@@ -94,13 +94,13 @@ MIRROR="${2:-}"
 # fails to match leaves no diff line to point at -- so tests/skills-backed.test.sh
 # asserts the derived set against the directory in BOTH directions, and asserts
 # that every entry here is a live symlink rather than a copy.
-ITEMS=(CLAUDE.md AGENTS.md bin statusline-command.sh)
+ITEMS=(CLAUDE.md bin statusline-command.sh)
 for _skill in "$REPO_DIR"/skills/*/; do
   [ -d "$_skill" ] || continue          # no match -> the literal glob, skip it
   ITEMS+=("skills/$(basename "$_skill")")
 done
 unset _skill
-if [ "${#ITEMS[@]}" -le 4 ]; then
+if [ "${#ITEMS[@]}" -le 3 ]; then
   printf 'install: derived NO skills from %s/skills -- refusing rather than installing a config with none.\n' "$REPO_DIR" >&2
   exit 1
 fi
@@ -590,9 +590,17 @@ fi
 # Global-memory injection hook: install into THIS OS's settings + verify.
 # (HOOK_CMD was computed and checked before the first link — see the validation
 # block above; it must not be recomputed here, or the check would be advisory.)
-install_global_memory_hook "$REPO_DIR/$SETTINGS_SRC" "$HOOK_CMD"
+# One hook per index PART (see "WHY PARTS" in inject-global-memory.sh): part 1 is the
+# bare command, parts 2..N append --part=N. N is read from the hook's own `parts=`
+# line so the registrations cannot drift from the layout that fills them.
+inject_parts="$(sed -n 's/^parts=\([1-9]\)$/\1/p' "$REPO_DIR/inject-global-memory.sh")"
+[ -n "$inject_parts" ] || { echo "install: no ^parts=N line in inject-global-memory.sh" >&2; exit 1; }
+for ((ip = 1; ip <= inject_parts; ip++)); do
+  ipcmd="$HOOK_CMD"; [ "$ip" -gt 1 ] && ipcmd="$HOOK_CMD --part=$ip"
+  install_global_memory_hook "$REPO_DIR/$SETTINGS_SRC" "$ipcmd"
+  preflight_global_memory_hook "$ipcmd" "$PRIMARY" ${MIRROR:+"$MIRROR"} || { echo "global-memory hook preflight FAILED" >&2; exit 1; }
+done
 warn_stale_inject_hooks "$REPO_DIR/$SETTINGS_SRC" "$HOOK_CMD"
-preflight_global_memory_hook "$HOOK_CMD" "$PRIMARY" ${MIRROR:+"$MIRROR"} || { echo "global-memory hook preflight FAILED" >&2; exit 1; }
 
 # --- Restore backed-up "global" memories as symlinks ---
 # memories/<root>/<projectdir>/<file> maps to ~/.<root>/projects/<projectdir>/memory/<file>.
@@ -666,11 +674,11 @@ fi
 # this set against the real repo listing in both directions, so a forgotten entry
 # is a red test, not a silent gap.
 WATCH_ITEMS=(
-  CLAUDE.md AGENTS.md README.md LICENSE .gitignore
+  CLAUDE.md AGENTS.md README.md LICENSE .gitignore .gitattributes
   settings.json settings.linux.json settings.windows.json
   install.sh sync.sh sync.ps1 watch.ps1 sync-memories.sh statusline-command.sh
   inject-global-memory.sh inject-global-memory.mjs inject-ops-lanes.sh
-  bin docs hooks memories output-styles plugins skills tests
+  bin directives docs hooks memories output-styles plugins skills tests
 )
 
 # --- macOS: auto-sync agent (launchd) ---

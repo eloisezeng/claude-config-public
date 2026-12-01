@@ -149,10 +149,10 @@ cp "$ROOT/memories/global/"*.md "$cb2/memories/global/"
 # is the WRONG direction: the long notice then fits, the short path never runs,
 # and the "names its count" assertion below passes on the long form. The mutant
 # control after it is what caught that.)
-sed 's/^  reserve=200$/  reserve=120/' "$ROOT/inject-global-memory.sh" \
+sed 's/^reserve=200$/reserve=120/' "$ROOT/inject-global-memory.sh" \
   > "$cb2/inject-global-memory.sh"
 
-notice="$(CLAUDE_GLOBAL_MEMORY_DIR="$cb2/memories/global" bash "$cb2/inject-global-memory.sh" | tail -1)"
+notice="$(CLAUDE_GLOBAL_MEMORY_DIR="$cb2/memories/global" bash "$cb2/inject-global-memory.sh" --all | tail -1)"
 case "$notice" in
   *"hooks abbreviated to"*) ok "short-notice fixture: the hook did abbreviate" ;;
   *) bad "short-notice fixture abbreviated NOTHING -- this case proves nothing: $notice" ;;
@@ -175,7 +175,7 @@ fi
 # the reader must refuse it instead of printing 0.
 sed 's/, \$lost chars cut)"$/)"/' "$cb2/inject-global-memory.sh" > "$cb2/hook.mut"
 mv "$cb2/hook.mut" "$cb2/inject-global-memory.sh"
-mutnotice="$(CLAUDE_GLOBAL_MEMORY_DIR="$cb2/memories/global" bash "$cb2/inject-global-memory.sh" | tail -1)"
+mutnotice="$(CLAUDE_GLOBAL_MEMORY_DIR="$cb2/memories/global" bash "$cb2/inject-global-memory.sh" --all | tail -1)"
 case "$mutnotice" in
   *"chars cut"*) bad "the mutant still names a count -- the sed missed, so the control below proves nothing" ;;
   *"hooks abbreviated to"*) ok "mutant control armed: abbreviating, naming no count" ;;

@@ -9,6 +9,18 @@ scope: global
 When you write a predicate that decides **"has this finished?"**, capture the tool's real terminal
 output once and control the detector against that captured text. Never hand-write the success case.
 
+**A WRAPPER around a fail-closed detector must distinguish "I could not read the answer" from "the
+answer is no", and three outcomes need three branches, never two.** `ci-green.sh` prints
+`VERDICT: ABORT -- check-runs API read FAILED ... (this is not a CI result)` and labels the case
+itself; a wrapper whose only branches are GREEN and everything-else reports a settled red on a
+transient API failure, which is a FALSE RED carrying the full authority of the detector it wrapped.
+Measured 2026-11-12: a hold stood down with `SETTLED_NOT_GREEN` while the three checks it was
+watching read `success`, `in_progress`, `success` — no check had failed, and the re-armed wrapper
+that retries ABORT settled GREEN on its first attempt. Retry ABORT, COUNT the retries and report
+them, and treat only the detector's own `not successful` wording as a genuine failure. The same
+reasoning as [[a-gate-may-not-read-its-verdict-from-the-gated-party]] applies one level up: a gate
+that collapses unreadable into negative has stopped measuring the subject.
+
 **Why.** Measured 2026-08-31 watching PR #332's checks. `gh pr checks` prints
 `"12 passed, 0 failed, 9 pending, 21 total"` while running and
 **`"22 passed, 0 failed, 22 total"`** when settled — the `pending` clause is *dropped*, not zeroed.
@@ -232,3 +244,25 @@ registered on a path-filtered run, and the ruleset required exactly two other co
 Overriding the detector was correct; overriding it because a handoff file said to would not have
 been, and the two are indistinguishable from the outcome. Related:
 [[a-declared-branch-rule-may-enforce-nothing]].
+
+**Before adjudicating such a refusal, check the BASE REF you handed the detector — a stale LOCAL
+branch widens the expected set, and then the detector is right about a wrong input.** The
+adjudication above is the fallback; this is the first thing to check, because it makes the refusal
+disappear instead of being reasoned past. `ci-green.sh` resolves its second argument with
+`git rev-parse --symbolic-full-name`, so `main` means the LOCAL `refs/heads/main`, and its
+changed-file set is `git merge-base <that> <sha>` to `<sha>`. In a worktree whose local `main` had
+not been fetched, that base was 3 commits stale, so the measured diff spanned everything that had
+landed on `main` in between — and hit a `paths:`-filtered workflow's patterns in twelve places that
+the pull request's real diff did not touch at all. GitHub evaluated the filter against the real diff
+and correctly never registered the job; the detector evaluated it against the stale-widened diff and
+correctly reported a job missing. Measured 2026-11-04 on `your-org/your-other-project` #569, one sha,
+three bases: `main` (stale) → NOT-GREEN `jobs never registered: ['your-module provider data']`; the true
+merge base → **GREEN, 7 checks**; `origin/main` → **GREEN, 7 checks**. **So always pass the
+remote-tracking ref — `ci-green.sh <sha> origin/main`, never `main`.** The general rule: a gate that
+derives its subject from a diff against a LOCALLY resolved ref inherits that ref's staleness, and
+the symptom is not a stale-looking error but a confident claim about a *job that never registered*.
+The tool's own comments reason carefully about fail-open and fail-closed in the path-filter reader
+and say nothing about the freshness of the ref the filter is measured against; a fix belongs there
+(prefer `refs/remotes/origin/X` when it exists, and print which ref was used), and note that
+`~/.claude/bin/ci-green.sh` is a COPY of the dotfiles file rather than a symlink, so it has to land
+twice — `[[a-linked-config-file-can-become-a-copy]]`.

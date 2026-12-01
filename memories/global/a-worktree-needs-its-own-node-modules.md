@@ -60,3 +60,21 @@ where the path is a real directory both forms of the pattern report "ignored" an
 passes either way — read the ignore FILE and prove the two forms differ in a scratch repo holding a
 real symlink, both directions. Same family as [[a-mention-is-not-a-property]] and
 [[absence-needs-a-probe-that-could-see-presence]].
+
+**In a repo of SEVERAL independent packages with no workspaces root, installing the one you are
+standing in is not installing the typecheck's inputs — and the error accuses the wrong file.**
+A package's `tsconfig.json` can `include` a sibling's source (`"include": ["src", "test",
+"../shared/src"]`) while that sibling is its own npm package with its own lockfile and its own
+dependencies. `npm ci` in your package then leaves the compiler resolving the sibling's imports
+upward from the sibling's directory, where it finds nothing. Measured 2026-11-28 on a fresh
+worktree: `npm run typecheck` exited 2 with exactly one error,
+`../shared/src/psl.ts(4,44): error TS2307: Cannot find module 'tldts'`, while the dependency was
+listed in BOTH packages' manifests; `npm ci` in the sibling made the same command exit 0 with no
+source change at all. The costly half is the misattribution — the run was inherited as "the
+typecheck is UNRUN, fix what it names", and what it named was a file nobody had touched, so the
+obvious reading is a defect in the new code. **How to apply:** derive the install set from the
+consumer's own `tsconfig` `include` list rather than from the directory you happen to be in, and
+read a TS2307 naming a path OUTSIDE your package as an install gap until the install is proved —
+run the command again after installing each included package before attributing anything to your
+diff. Same shape as [[a-missing-check-may-fail-loudly-at-the-wrong-subject]]: a loud red at the
+wrong subject sends the next reader to debug a party that did nothing.

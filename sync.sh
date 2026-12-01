@@ -19,9 +19,19 @@
 # FAILURES ARE NEVER SWALLOWED. This script runs unattended, so a git error that
 # scrolls past silently is an error nobody ever sees — the repo then drifts for
 # days while every session believes it is synced. Every git step is checked; a
-# failure is logged with its stderr, raised as a desktop notification, and left
-# in place (no auto-abort) so the half-finished state can be diagnosed. Exit
+# failure is logged with its stderr and raised as a desktop notification. Exit
 # status is non-zero on any failure.
+#
+# A FAILED REBASE IS CANCELLED, NEVER LEFT OPEN (2026-11-14). The old rule left a
+# conflicted `git pull --rebase` in place "for diagnosis", and every later run then
+# refused to touch the repo: one MEMORY.md conflict on 2026-11-02 stopped the backup
+# for twelve days and raised 1,011 identical banners. Cancelling loses nothing --
+# the local commits stay on the branch, the remote's are in the remote-tracking ref,
+# and the log records the conflicting files -- so the next run simply retries.
+#
+# A BANNER IS SHOWN ONCE PER FAILURE. The same failure repeating (it recurs on every
+# trigger) stays in the log only; a different failure, or a recovery followed by a
+# new failure, shows a banner again. See notify().
 
 # Schedulers (launchd / systemd) give a minimal PATH; cover both OSes' tool dirs.
 export PATH="/opt/homebrew/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin"
@@ -42,8 +52,26 @@ LOG_FILE="$LOG_DIR/claude-config-sync.log"
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
 log() { printf '%s %s\n' "$(ts)" "$1" >> "$LOG_FILE"; }
 
-# A failure must be visible without anyone thinking to open a log file.
+# A failure must be visible without anyone thinking to open a log file -- once.
+# The key ignores digits, so "85 commits unbacked" and "86 commits unbacked" are
+# the same failure. A run that completes cleanly deletes the record (notify_reset),
+# so the next failure, even an identical one, is shown again.
+NOTIFIED_FILE="$LOG_DIR/claude-config-sync.notified"
+notify_reset() { rm -f "$NOTIFIED_FILE" 2>/dev/null; return 0; }
 notify() {
+  local key
+  key="$(printf '%s' "$1" | tr -d '0-9')"
+  if [ -f "$NOTIFIED_FILE" ] && [ "$(cat "$NOTIFIED_FILE" 2>/dev/null)" = "$key" ]; then
+    log "banner not repeated: this failure was already shown"
+    return 0
+  fi
+  printf '%s' "$key" > "$NOTIFIED_FILE" 2>/dev/null
+  # Test seam: record the banner instead of displaying it. PATH is pinned above,
+  # so a test cannot intercept osascript any other way.
+  if [ -n "${CLAUDE_CONFIG_SYNC_NOTIFY_LOG:-}" ]; then
+    printf '%s\n' "$1" >> "$CLAUDE_CONFIG_SYNC_NOTIFY_LOG"
+    return 0
+  fi
   case "$(uname)" in
     Darwin)
       osascript -e "display notification \"$1\" with title \"Claude config sync FAILED\"" \
@@ -84,6 +112,15 @@ fail() {
   echo "sync.sh: repo left as-is for inspection: $REPO" >&2
   echo "sync.sh: log: $LOG_FILE" >&2
   notify "$msg — see $LOG_FILE"
+  # EVERY failure class gets the persistent channel, not just the auth one. A toast
+  # shows for a few seconds and is gone, and notify() deliberately suppresses a
+  # repeat of the same failure, so a recurring failure's only trace is a log line
+  # saying "banner not repeated". Measured 2026-11-20: this Mac's main sat 79 commits
+  # unbacked for two days behind ONE CLAUDE.md conflict, because the conflict path
+  # raised a toast and wrote no lane, while ops_lane_open was reachable only from the
+  # auth/ownership branch. The lane is restated into every new session's context by
+  # inject-ops-lanes.sh, which is the channel that does not expire.
+  ops_lane_open "$msg"
   exit 1
 }
 
@@ -116,7 +153,7 @@ updated: $(date '+%Y-%m-%d')
 ---
 Written automatically by sync.sh. This lane closes itself on the next successful push.
 
-The desktop notification for this fires at most once every 6h and does not persist;
+The desktop notification for this fires once per failure and does not persist;
 this lane is the channel that does. Diagnose with:
 
     cd "$REPO" && git push        # see the real error
@@ -183,6 +220,47 @@ credential_self_repair() {
   return 0
 }
 
+# Rebase onto the remote, or cancel the rebase and fail. Never leaves the repo
+# mid-rebase: an open rebase makes every later run refuse (see the header).
+# $1 = which step hit it (logged only); $2 = optional extra stderr for the detail.
+# The banner text names only the conflicting files, never the step: the first run
+# meets a conflict in the pull and every retry meets the SAME conflict in the push
+# path, and a step-specific message would show a "new" banner for an old failure.
+pull_rebase_or_cancel() {
+  local err conflicted
+  if err="$(git pull --rebase --autostash -q 2>&1)"; then return 0; fi
+  conflicted="$(git diff --name-only --diff-filter=U 2>/dev/null | tr '\n' ' ')"
+  conflicted="${conflicted% }"
+  log "rebase failed during: $1"
+  if [ -e "$GIT_DIR_PATH/rebase-merge" ] || [ -e "$GIT_DIR_PATH/rebase-apply" ]; then
+    if git rebase --abort >/dev/null 2>&1; then
+      log "cancelled the conflicted rebase; local commits kept, next run retries"
+    else
+      log "WARNING: git rebase --abort failed; the repo is still mid-rebase"
+    fi
+  fi
+  fail "another machine edited the same lines (conflict in: ${conflicted:-unknown}); the rebase was cancelled and will be retried" \
+       "${2:+$2
+}$err"
+}
+
+# Drop exact duplicate entry lines ("- ...") from every tracked MEMORY.md index.
+# The union merge rule in .gitattributes keeps both sides of an index conflict,
+# so two machines adding the same line leave it twice. Only identical lines go;
+# two different lines for one memory are both kept, since neither can be called
+# the stale one from here.
+dedupe_index_lines() {
+  local idx tmp before after
+  while IFS= read -r idx; do
+    [ -f "$idx" ] || continue
+    tmp="$idx.dedupe.$$"
+    awk '!(/^- / && seen[$0]++)' "$idx" > "$tmp" || { rm -f "$tmp"; continue; }
+    if cmp -s "$idx" "$tmp"; then rm -f "$tmp"; continue; fi
+    before="$(wc -l < "$idx")"; after="$(wc -l < "$tmp")"
+    mv "$tmp" "$idx" && log "removed $(( before - after )) duplicate index line(s) from $idx"
+  done < <(git ls-files 2>/dev/null | grep -E '(^|/)MEMORY\.md$')
+}
+
 ops_lane_close() {
   [ -f "$OPS_LANE" ] || return 0
   # Only ever flips open -> closed; never deletes, so the record survives.
@@ -235,6 +313,7 @@ fi
 # 1. Commit local changes, if any. Cluster nodes have no git identity configured
 #    (and config edits are off-limits), which attributes auto-commits to the
 #    hostname — fall back to the real identity per-command, only when unset.
+dedupe_index_lines
 IDENT=()
 git config user.email >/dev/null 2>&1 \
   || IDENT=(-c user.name="the user Zeng" -c user.email="you@example.com")
@@ -313,13 +392,19 @@ if ! ls_out="$(git ls-remote "$remote" "refs/heads/$branch" 2>&1)"; then
 fi
 remote_sha="${remote_sha:-$(printf '%s' "$ls_out" | awk 'NR==1{print $1}')}"
 
-if [ -n "$remote_sha" ] && [ "$remote_sha" != "$head_sha" ] && [ "$remote_sha" != "$tracked_sha" ]; then
-  if ! err="$(git pull --rebase --autostash -q 2>&1)"; then
-    # Deliberately NOT `git rebase --abort`: the conflicted state is the only
-    # record of what diverged, and discarding it hides a real collision between
-    # two machines editing the same file.
-    fail "git pull --rebase failed (likely a conflict with another machine)" "$err"
-  fi
+# "The remote advanced since our last fetch" misses a checkout that is BEHIND a
+# fetch made by something else -- a manual `git fetch`, or a linked worktree
+# sharing these refs (2026-11-14: a push from a worktree left this checkout two
+# commits behind while every sync exited 0 having pulled nothing). So also pull
+# whenever HEAD is behind the remote-tracking ref.
+behind="$(git rev-list --count "HEAD..$remote/$branch" 2>/dev/null || echo 0)"
+if [ -n "$remote_sha" ] && [ "$remote_sha" != "$head_sha" ] \
+   && { [ "$remote_sha" != "$tracked_sha" ] || [ "${behind:-0}" -gt 0 ]; }; then
+  # A conflict here used to be left open deliberately, as "the only record of
+  # what diverged". It is not the only record: both sides survive as commits and
+  # the conflicting files are logged, while the open rebase blocked every later
+  # run. pull_rebase_or_cancel cancels it instead.
+  pull_rebase_or_cancel "the pull after the remote advanced"
   log "pulled (remote advanced) -> $(git rev-parse --short HEAD)"
 fi
 
@@ -365,10 +450,7 @@ meant to be world-readable."
   esac
   if ! push_err="$(git push -q 2>&1)"; then
     # Raced with another machine's push: rebase on the new tip and retry once.
-    if ! pull_err="$(git pull --rebase --autostash -q 2>&1)"; then
-      fail "push rejected, and the follow-up rebase failed" "$push_err
-$pull_err"
-    fi
+    pull_rebase_or_cancel "the retry after a rejected push" "$push_err"
     if ! push_err2="$(git push -q 2>&1)"; then
       fail "push failed after rebasing on the new remote tip" "$push_err2"
     fi
@@ -377,4 +459,11 @@ $pull_err"
   ops_lane_close
 fi
 
+# A run that got here completed cleanly, so any failure already shown is over.
+# ops_lane_close too, not only on the push path: now that every failure opens the
+# lane, a recovery whose run has nothing left to push (another machine already took
+# our commits, or the fix was to a file git does not track) would otherwise leave the
+# lane open for ever, telling every new session the backup is broken when it is not.
+ops_lane_close
+notify_reset
 exit 0

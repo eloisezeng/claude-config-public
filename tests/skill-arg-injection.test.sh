@@ -113,6 +113,27 @@ python3 "$GUARD" "$HS" >/dev/null 2>&1
 check 'a nested synced/ below a skill is still scanned' 1 "$?"
 rm -rf "$HS"
 
+# --- 7b. the harness .trash shape with NO manifest ------------------------------
+# Measured 2026-11-18: the live `.trash` held 13 `<stamp>/<skill>/` entries and no
+# manifest.json at any depth the manifest globs reach, so the guard walked 13
+# trashed copies of the harness's own skills and the live-tree leg below reddened
+# over prose this repo cannot fix. The exemption is still TWO facts: the reserved
+# name, and every child being a stamp-named generation directory.
+STAMP=1794769447306-93489-1c79f28e24338b08b5c34e87aaa27f00-Gh85uu
+mkdir -p "$HS/.trash/$STAMP/pdf"
+printf 'cost $5 and $1\n' > "$HS/.trash/$STAMP/pdf/REFERENCE.md"
+mkdir -p "$HS/real/x"; printf 'no tokens here\n' > "$HS/real/x/SKILL.md"
+python3 "$GUARD" "$HS" >/dev/null 2>&1
+check 'a manifest-less .trash of stamp-named generations is skipped' 0 "$?"
+python3 "$GUARD" "$HS" 2>&1 | grep -q "SKIP harness-owned sync container.*\.trash"
+check 'the .trash skip is COUNTED in the report, not silent' 0 "$?"
+# CONTROL: one child that is NOT a generation stamp puts the whole container back
+# in scope, so the carve-out cannot swallow a hand-made directory parked there.
+mkdir -p "$HS/.trash/my-own-notes"
+python3 "$GUARD" "$HS" >/dev/null 2>&1
+check 'a .trash holding one non-stamp child is scanned again' 1 "$?"
+rm -rf "$HS"
+
 # --- 8. the live tree is clean --------------------------------------------------
 # Print the guard's own report on failure. This leg reads the LIVE skill tree, so
 # any session's throwaway probe skill reddens it for every other session -- and a

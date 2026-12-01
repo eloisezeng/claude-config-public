@@ -21,6 +21,16 @@ and `origin/main`, so the rule was not new and no merge introduced it: nothing h
 The same run also exposed a test that passed alone and failed under parallel load — a class a
 subset run structurally cannot see, because the load is the trigger.
 
+**The sharpest sub-case: the files NAMED after the thing you changed are not the files that READ
+it.** Measured 2026-11-09 on the your-other-project rebrand-buyers arc. A task added one member to
+the derived `LANE_REGISTRY`, ran the five test files whose names are about that registry, and all
+five were green — while a sixth file, which hand-types the registry's RENDERED label taxonomy as a
+list, had been red since that commit. Proved by control rather than inferred: stashing the next
+task's work and re-running gave the identical 1-failed/25-passed. The five guards check the
+registry's SHAPE; the red file checks what the registry PRODUCES, and nothing in its name says so.
+So after joining a derived set, grep for who QUANTIFIES over that set's output — a hand-typed
+restatement of a derived list is the thing a shape guard cannot see.
+
 **How to apply:** run the FULL suite at the LAST commit of an arc, never only at the first, and
 treat the last full-suite SHA as a tracked fact — if it is not HEAD, the arc is not verified.
 Budget one full run per fix round's close, not per arc. When main has moved, run it on the MERGED

@@ -11,6 +11,8 @@ fail=0
 # runtimes to the same value, so each test reads its own subject and they agree.
 BUDGET="$(grep -E '^const BUDGET = [0-9]+;$' "$HOOK" | head -1 | grep -Eo '[0-9]+')"
 [ -n "$BUDGET" ] || { echo "FAIL: no ^const BUDGET = N; line in $HOOK (anchor moved?)"; exit 1; }
+PART_BYTES="$(grep -E '^const PART_BYTES = [0-9]+;$' "$HOOK" | head -1 | grep -Eo '[0-9]+')"
+[ -n "$PART_BYTES" ] || { echo "FAIL: no ^const PART_BYTES = N; line in $HOOK (anchor moved?)"; exit 1; }
 assert_contains() { case "$2" in *"$1"*) ;; *) echo "FAIL: expected to contain: $1"; fail=1;; esac; }
 assert_empty()    { [ -z "$1" ] && return; echo "FAIL: expected empty output, got: $1"; fail=1; }
 assert_eq()       { [ "$1" = "$2" ] && return; echo "FAIL: expected '$2' got '$1'"; fail=1; }
@@ -46,7 +48,7 @@ assert_empty "$out"
 # and keeps all 400 slugs. Assert the count, not just the notice — a notice
 # claiming "every one is listed" is a MENTION, and a mention is not a property.
 awk 'BEGIN { for (i = 0; i < 400; i++) print "- [x" i "](x" i ".md) — padding line, long enough that the hook must be abbreviated to fit" }' > "$tmp/global/MEMORY.md"
-out="$(CLAUDE_GLOBAL_MEMORY_DIR="$tmp/global" node "$HOOK")"
+out="$(CLAUDE_GLOBAL_MEMORY_DIR="$tmp/global" node "$HOOK" --all)"
 listed="$(printf '%s\n' "$out" | grep -c '^- ')"
 [ "$listed" -eq 400 ] || { echo "FAIL: $listed of 400 memories listed (expected all 400)"; fail=1; }
 assert_contains "hooks abbreviated to" "$out"
@@ -57,19 +59,31 @@ n_abbrev="$(printf '%s\n' "$out" | sed -n 's/.*[^0-9]\([0-9][0-9]*\) hooks abbre
 n_cap="$(printf '%s\n' "$out" | sed -n 's/.*hooks abbreviated to \([0-9][0-9]*\) chars.*/\1/p')"
 [ "${n_abbrev:-0}" -gt 0 ] || { echo "FAIL: notice claims abbreviation but cut nothing ($n_abbrev)"; fail=1; }
 [ "${n_cap:-0}" -gt 0 ]    || { echo "FAIL: hooks abbreviated away entirely (cap=$n_cap)"; fail=1; }
-[ "${#out}" -le "$BUDGET" ] || { echo "FAIL: exceeds budget $BUDGET (${#out})"; fail=1; }
+# Since 2026-11-19 the ceiling is PER PART, in bytes: the harness replaces any one
+# hook output over 10,000 chars with a 2,048-byte preview, so the whole index is
+# split across parts and EACH must stay under PART_BYTES.
+for p in 1 2 3 4 5 6 7 8 9; do
+  pb="$(CLAUDE_GLOBAL_MEMORY_DIR="$tmp/global" node "$HOOK" --part=$p | wc -c | tr -d " ")"
+  [ "$pb" -le "$PART_BYTES" ] || { echo "FAIL: part $p is $pb bytes (ceiling $PART_BYTES)"; fail=1; }
+done
 
-# Case D2: the fallback. When the bare SLUGS alone overflow the budget there
+# Case D2: the fallback. When the bare SLUGS alone overflow every part there
 # is nothing left to abbreviate, so entries must be dropped — and the notice must
 # still name the count. Without this case the drop path is untested code.
-awk 'BEGIN { for (i = 0; i < 400; i++) { s = sprintf("slug-%03d-padded-out-to-sixty-odd-characters-so-slugs-alone-overflow", i); print "- [" s "](" s ".md) — h" } }' > "$tmp/global/MEMORY.md"
-out="$(CLAUDE_GLOBAL_MEMORY_DIR="$tmp/global" node "$HOOK")"
+awk 'BEGIN { for (i = 0; i < 1000; i++) { s = sprintf("slug-%04d-padded-out-to-sixty-odd-characters-so-slugs-alone-overflow", i); print "- [" s "](" s ".md) — h" } }' > "$tmp/global/MEMORY.md"
+out="$(CLAUDE_GLOBAL_MEMORY_DIR="$tmp/global" node "$HOOK" --all)"
 assert_contains "TRUNCATED:" "$out"
 assert_contains "memories are NOT loaded" "$out"
 case "$out" in
   *"TRUNCATED: 0 of "*) echo "FAIL: truncation notice reports 0 dropped"; fail=1;;
   *"TRUNCATED: of "*)   echo "FAIL: truncation notice has no count"; fail=1;;
 esac
-[ "${#out}" -le "$BUDGET" ] || { echo "FAIL: exceeds budget $BUDGET (${#out})"; fail=1; }
+# Since 2026-11-19 the ceiling is PER PART, in bytes: the harness replaces any one
+# hook output over 10,000 chars with a 2,048-byte preview, so the whole index is
+# split across parts and EACH must stay under PART_BYTES.
+for p in 1 2 3 4 5 6 7 8 9; do
+  pb="$(CLAUDE_GLOBAL_MEMORY_DIR="$tmp/global" node "$HOOK" --part=$p | wc -c | tr -d " ")"
+  [ "$pb" -le "$PART_BYTES" ] || { echo "FAIL: part $p is $pb bytes (ceiling $PART_BYTES)"; fail=1; }
+done
 
 [ "$fail" = 0 ] && echo "PASS: inject-global-memory" || exit 1

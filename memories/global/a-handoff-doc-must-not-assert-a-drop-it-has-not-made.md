@@ -25,6 +25,22 @@ failure mode. The wording is the defect — not either session.
 - Resolve a contested seat BY ARTIFACT, never by any document's claim or by a `ListAgents` row: read each candidate's
   `state`/`tempo`/`updatedAt` and take two transcript-size samples ~50 s apart. Growth is life; a document is not.
   [[verify-claims-against-artifacts]], [[absence-needs-a-probe-that-could-see-presence]]
+- **Liveness proves BOTH are alive and picks NO winner, so the tiebreak must be an artifact neither seat authors:
+  the LAST `session_id` line of `<handoff>.md.dispatch`.** That record is the only thing the stall watchdog, the lane
+  ledger and `claude attach` read, so a seat absent from it cannot close the lane correctly — which makes "stand down
+  if it is not my id" deterministic, self-evaluable and needing no negotiation. Prefer it to "the freshest context
+  window", which two seats score differently and neither can verify about the other. Measured 2026-11-21: three seats
+  were dispatched onto one handoff in six minutes and all three were live, two of them taking an assistant turn
+  **0.2 seconds apart**; all three reached that rule independently and stood down to the one the record named. Expect
+  N live seats whenever the DISPATCHER restarts, because `handoff.sh` writes its record before the launch and a
+  verified dispatch retires the dispatcher, so it dies before reading its own result and re-dispatches on each
+  restart — and the record OVERWRITES its `session_id` rather than appending, so attempt 2 cannot see attempt 1 and
+  every record still names the same `retired_predecessor`, retiring no sibling successor.
+  [[a-launchers-error-message-may-postdate-its-irreversible-half]], [[a-dispatchers-duplicate-guard-can-name-your-own-seat]]
+- A stood-down seat does NOT run `handoff.sh --close`: the close takes the lane key on the command line and verifies
+  no ownership, so it would record a live sibling's lane as completed. Hand your measurements over and go quiet; the
+  useful role left is the read-only one the owner cannot do while it works.
+  [[the-injected-lane-marker-can-name-a-sibling-lane]]
 - While a seat is contested the invariant is **NOBODY acts on the irreversible step** — settle first, then act. Say
   which criterion decided it; the freshest context window should hold the seat, because the irreversible stretch is
   the one that must not run out of room. [[handoff-at-boundaries-saves-tokens]]

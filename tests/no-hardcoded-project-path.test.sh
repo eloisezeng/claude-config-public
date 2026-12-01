@@ -95,7 +95,7 @@ bin/sanitize-to-public.test.sh	6	4489c6fd0134,d9993690abb0,e7f40aa0b435,f3ad0efd
 tests/settings-portable-paths.test.sh	5	622719b7a59c,bb0fbb9f471e,d5fc56b69b2d	synthetic homes and the mirror's install path are the inputs under test — this file exists to prove hook commands stay portable across install locations
 bin/install-lavish-fork.sh	1	9ddad9dbe005	lavish-axi is a global TOOL, not a project; its fork path is specified in CLAUDE.md and LAVISH_FORK_DIR already overrides it
 install.sh	3	18641e1365d1,37be033df8f7,a28d385d10ee	the matches are synthetic fixtures inside install.sh's own self-test -- directories it creates and deletes in a temp home, naming no project on any machine
-settings.linux.json	3	2301edea749a,4096b62780f6,622719b7a59c	it names this repo's own install location on Linux, which a settings JSON has nowhere to derive from; tests/settings-portable-paths.test.sh is the file that proves these commands stay portable
+settings.linux.json	8	2301edea749a,4096b62780f6,622719b7a59c	it names this repo's own install location on Linux, which a settings JSON has nowhere to derive from; tests/settings-portable-paths.test.sh is the file that proves these commands stay portable
 EOF
 }
 
@@ -254,7 +254,8 @@ fi
 # tree-derived check it means the same thing in the published mirror.
 # `[[a-surviving-mutant-may-mean-the-property-is-unobservable]]`
 EXPECTED_ALLOW=5        # entries
-EXPECTED_HITS=18        # the sum of their ceilings
+EXPECTED_HITS=23        # the sum of their ceilings (18 -> 23 on 2026-11-19: settings.linux.json registers the
+                        # global-memory hook once per index PART, five more lines with the SAME token)
 EXPECTED_TOKENS=15      # the number of distinct token digests they list between them
 n_allow="$(allow_list | grep -c .)"
 n_hits="$(allow_list | cut -f2 | paste -sd+ - | bc)"

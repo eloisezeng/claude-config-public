@@ -161,4 +161,55 @@ rc=$?; rm -rf $D
   fi
 } 2>/dev/null || true
 
+# ---------------------------------------------------------------------------------------------
+# ADVISORY ONLY: a STALE local branch passed as [base-ref].
+#
+# The [base-ref] argument does two jobs: it supplies `github.base_ref` for a job `if:`, and it is
+# the left side of the `git merge-base` above that produces the changed-file set. The second job is
+# the one that bites. A path-filtered workflow is required exactly when the changed-file set matches
+# its `paths:`, so an OVERSTATED diff over-requires jobs that never ran, and the verdict is a
+# permanent NOT-GREEN naming a job nobody can make register -- the precise failure mode
+# ci-derive.py's path_filter was written to prevent, arriving through its input instead of its rule.
+#
+# Measured 2026-11-15 on your-org/your-other-project, head 14b99b72: `ci-green.sh 14b99b72
+# main` read NOT-GREEN on `['your-module provider data']`, while `ci-green.sh 14b99b72 origin/main` read
+# GREEN on the same sha with the same seven green checks. The worktree's local `main` was 6fc55f08
+# against origin/main's 45f1333e, which made the changed-file set 2,987 files instead of 27, and
+# those 2,987 include `package.json`, `package-lock.json`, `.github/workflows/your-module.yml` and ten
+# files under `your-module/provider-data/` -- every one of your-module.yml's four filter entries. A session
+# then wrote the tool up in a handoff as defective, naming a cause (`your-module.yml` "is triggered by
+# push: branches: [main] and nothing else") that the file itself refutes at line 30.
+#
+# So: same verdict, one more sentence, naming the count and the invocation that fixes it. Same
+# contract as the block above -- $rc untouched, quiet on any error.
+# ---------------------------------------------------------------------------------------------
+{
+  if [ "$#" -ge 2 ]; then
+    stale_full=$(git rev-parse --symbolic-full-name "$2" 2>/dev/null) || stale_full=""
+    stale_full=${stale_full%%$'\n'*}
+    case "$stale_full" in
+      refs/heads/*)
+        stale_lb=${stale_full#refs/heads/}
+        stale_up=$(git rev-parse --symbolic-full-name "${stale_lb}@{upstream}" 2>/dev/null) || stale_up=""
+        stale_up=${stale_up%%$'\n'*}
+        if [ -z "$stale_up" ] && git rev-parse --verify -q "refs/remotes/origin/$stale_lb" >/dev/null 2>&1; then
+          stale_up="refs/remotes/origin/$stale_lb"
+        fi
+        if [ -n "$stale_up" ]; then
+          stale_n=$(git rev-list --count "$stale_full".."$stale_up" 2>/dev/null) || stale_n=0
+          case "$stale_n" in
+            ''|0|*[!0-9]*) ;;
+            *)
+              echo "ADVISORY: the [base-ref] you passed, '$2', is a LOCAL branch $stale_n commit(s)"
+              echo "ADVISORY:   behind ${stale_up#refs/remotes/}. The changed-file set, and so every"
+              echo "ADVISORY:   path-filtered workflow in the expected set, was derived from that stale"
+              echo "ADVISORY:   base. Re-run as: $(basename "$0") $1 ${stale_up#refs/remotes/}"
+              ;;
+          esac
+        fi
+        ;;
+    esac
+  fi
+} 2>/dev/null || true
+
 exit $rc

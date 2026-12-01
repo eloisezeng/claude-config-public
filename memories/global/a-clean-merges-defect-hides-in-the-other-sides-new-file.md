@@ -1,0 +1,27 @@
+---
+name: a-clean-merges-defect-hides-in-the-other-sides-new-file
+description: Deriving a shared constant at one site fixes only the tree you can see — a sibling branch in flight re-inlines the old value in a NEW file, which overlaps no path, conflicts with nothing, and merges clean; so census the MERGED tree and read the other side's added files, not only the conflicting ones
+scope: global
+metadata:
+  type: feedback
+---
+
+Replacing a hand-written shared constant with one derived from the artifact closes the class **as of the tree you measured**.
+It does not close the class, because a sibling branch already in flight is writing that same value out by hand, and it is writing it in a file that does not exist on your side yet.
+
+**A new file exists on one side only, so git has nothing to conflict on.** `git diff --name-only` between the two branches reports ZERO overlapping paths, the merge is reported clean by the `ort` strategy, and the defect is in the tree. Every instrument that looks at the merge itself reads green: there is no conflict marker, no deleted test, and no weakened assertion in the diff.
+
+**Measured (your-project, 2026-11-18).** A branch healed a section-labelling rule so the shipped lesson draws 12 section bands instead of 13, and converted the whole class it could see: four e2e specs and five unit files that each carried `const SECTION_COUNT = 13` now read `SHIPPED_SECTION_COUNT`, derived once from the lesson in `web/e2e/helpers/sectionBands.ts`. Meanwhile a sibling pull request landed a brand-new 343-line spec carrying its own `const SECTION_COUNT = 13`, asserted in its `beforeEach`. The two branches touched no path in common. The merge was clean, and all four of that spec's tests would have failed before their first assertion.
+
+**What to do, in this order.**
+
+1. After any merge, re-run the class census on the **MERGED** tree, never on your own branch. The census you ran at branch time was a measurement of a tree that no longer exists.
+2. Read the other side's **ADDED** files deliberately, not only the files git conflicted on. The conflicting files are the ones git already made you look at; the added ones are where a clean merge keeps its defect.
+3. Expect the new instance to be written in good faith. The sibling's own session may have said in writing that it made no change to the shared artifact and asked your lane to own the constant — and it is still true that its new file hard-codes the old value, because it was authored against the old one. A hunk restoring a hand-written count is a merge defect, never the other author's intent, so fix it and say so rather than negotiating it.
+4. Say in the derivation site's comment what the value has been historically, so the next reader can date a stale copy on sight. The your-project helper records 15, then 13, then 12 with the decision that moved each one.
+
+**The mirror shape: the other side MOVED what your new files import (your-extension-project, 2026-11-28).** Main relocated five modules from `server/src/` into a new `shared/`, while this branch added five new files importing them at the old paths. Git had nothing to conflict on in that direction either — the deletions are on one side and the new importers on the other — so the merge was clean and five imports named directories that no longer existed. The compiler found all five, and a modification to one of the moved files was carried across the rename correctly, which is what makes the broken half easy to miss. So after a merge, read the other side's RENAMED and DELETED paths against your own added files' imports, not only its added files; and expect a relocated module to bring its own dependency manifest with it, so a checkout that looks complete fails to resolve a package until you install in the new directory.
+
+**A post-merge red names its parent by `git log -S`, never by the merge you just made (your-extension-project, 2026-11-29).** A sibling's task added a seventh index to the shared store declaration; a file of THIS branch named the production index set as literals and asserted it both directions, and that file does not exist on the sibling's branch, so the sibling updated the one census they could see and not this one. The red surfaced in the gate run right after a merge of `main` and read exactly as if `main` had caused it — `git log -S '<the new name>'` named the sibling's commit instead, which had arrived one merge earlier. Two consequences: attribute every post-merge red by searching for the symbol rather than by which merge preceded it, and run the WHOLE gate after a merge, not the package you were just editing — that earlier merge was verified with one package's three steps and left the other package's suite red in the tree for a full window, where it then accused the next merge. The fix for an inbound legitimate member is to ADD it with its reason, never to weaken the comparison to a subset: the literals are what a derived comparison cannot be, because `INDEXES` compared to itself agrees whatever it lost.
+
+The general shape is wider than a constant. Anything you converted from "written at N sites" to "derived at one" has a window between your census and your merge, and every actor inside that window is still authoring against the old form — see `[[replacing-a-list-with-a-glob-changes-the-set]]` for the same hazard in the other direction, and `[[merge-clean-is-not-merge-correct]]` for why test colour on either parent cannot answer for the merged tree.

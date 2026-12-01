@@ -1,0 +1,5 @@
+# Memory indexes are one independent line per memory, and both machines append to
+# them. Without this rule every concurrent addition is a rebase conflict that stops
+# the config sync (2026-10-28, 2026-11-02 and 2026-11-14 were all this file).
+# "union" keeps both sides' lines; sync.sh then drops exact duplicate lines.
+MEMORY.md merge=union

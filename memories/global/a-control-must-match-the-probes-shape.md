@@ -82,6 +82,26 @@ So: before trusting a control, state the exact shape of the thing that failed an
 has that shape. And when a striking result rests on one probe you wrote yourself, re-read the probe's
 own full output before writing it up — the refutation is often already in it.
 
+**A MODE is part of the shape.** Measured 2026-11-18: a control for "does `--mute-audio` reach the
+browser?" was run HEADLESS while the subject is HEADFUL, and it read the flag as present on BOTH
+sides, because Playwright injects `--mute-audio` itself in headless. The control therefore could not
+see the flag's absence and proved nothing. Re-run headful — the subject's own mode — and the two
+sides separated cleanly: zero mute tokens without the argument, exactly one with it. Any switch that
+changes what the environment supplies (headless, a CI flag, a test-only default, a debug build) must
+be set the way the subject sets it, or the control is a different experiment.
+
+**A fourth shape, measured 2026-12-01: a positive control must CALL the assertion under test, not
+re-implement it.** Two test files each held a parity case comparing a hand-transcribed TypeScript copy
+against the Python value, and beneath each sat a control that built two deliberately altered copies and
+compared them with `assert.deepEqual` ITSELF. Each control therefore proved that `assert.deepEqual` works,
+which nothing doubted. With all three live comparisons weakened to compare the Python value with ITSELF, the
+file exited 0 at 5 pass and 0 fail, both controls green. The remedy is structural rather than a stronger
+assertion: extract each comparison into ONE function, have the live case call it, and have the control call
+THE SAME function and require it to accept the real pair and refuse an altered copy — altered on the side a
+hand transcription actually gets wrong, which is the authored copy and not the generated one. Re-armed
+against the repaired file, the same weakening reddened BOTH controls. Add per-subject non-vacuity in the same
+change, because two empty tables agree and an empty list equals an empty list.
+
 Related: [[surprising-result-check-metric-identity]] (a surprising number is a defect signal first),
 [[absence-needs-a-probe-that-could-see-presence]], [[verify-claims-against-artifacts]],
 [[control-a-settle-detector-on-captured-output]], [[re-read-cannot-tell-wrong-from-acted-on]].

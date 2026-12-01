@@ -35,6 +35,32 @@ pointer document, which is where the refutation usually already is (measured 202
 said "no merged PR title mentions search as of 2026-10-28, but verify in code", and the lane it
 pointed at recorded the whole arc SHIPPED six weeks earlier under PR #55, titled "Make *searching*
 a department code…"; the right deliverable was not the build but a re-proof that the shipped
-feature still worked on today's tree — 136 assertions and five live queries). Related:
+feature still worked on today's tree — 136 assertions and five live queries).
+
+An inherited REPRODUCTION VERDICT is the same class wearing a reviewer's authority, and the
+dangerous one is "NOT REPRODUCED", because a brief that hands you four confirmations and one
+refutation reads as careful rather than as partial. It is a claim about the predecessor's SEARCH,
+not about the artifact: re-settle it in the DATA before you drop the finding, since one group-by
+over the live table is cheaper than the grep that failed. Expect the producer to be a COERCION
+rather than a literal — a value no `git grep` for it can ever find, because nothing writes it
+(measured 2026-11-12: a brief said a reviewer's "cadence_step 0 is used for counter messages" did
+not reproduce, "no writer of step 0 was found; 0 is only the schema DEFAULT", and said to trust the
+table; `SELECT cadence_step, COUNT(*) … GROUP BY 1` returned one live row at step 0, and the writer
+was `Number(payload.cadenceStep ?? 0)` meeting a card type whose payload omits the field. Acting on
+the inherited verdict would have shipped a page labelling a real negotiation reply a "follow-up").
+A lane's own RE-MEASUREMENT is the hardest member to distrust, because it is fresh, it is dated, and
+it was true when it was taken — and it expires at the rate its SUBJECT moves, which for
+`origin/main` on a fanned-out repository is several times a day. Re-run it at YOUR base sha, and
+read the note's own recurrence count as the prediction it is: a row whose comment records three
+previous staleness repairs is telling you the fourth is live now, not that the class is handled
+(measured 2026-12-01: a lane filed the day before said a mutation table's selftest exited 1 on one
+stale anchor, and a sibling seat re-measured it as exiting 0 at `0bcb9e6` while deliberately
+leaving the lane open for its structural half; forty minutes later, at `671c6387`, it exited 1
+again with THREE rows arming nothing — the schema anchor for the fourth time — and a row that
+arms nothing reports MISARMED rather than a verdict, so its mutant is not exercised at all). The
+structural half of such a lane is what makes the instance stop recurring, so fix the instance and
+land the gate in the same change rather than reporting the repair.
+
+Related:
 [[absence-needs-a-probe-that-could-see-presence]] · [[verify-claims-against-artifacts]] ·
 [[fetch-before-you-diagnose]] · [[start-local-runs-from-a-saved-copy-of-live-settings]]

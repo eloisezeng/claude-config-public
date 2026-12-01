@@ -104,23 +104,21 @@ except Exception:
 esac
 
 case "$IN" in
-  *task_completed*|*auth_success*|*elicitation_complete*|*elicitation_response*) exit 0 ;;
+  *task_completed*|*auth_success*|*elicitation_complete*|*elicitation_response*|*quota_auto_resume_fired*) exit 0 ;;
 esac
 
+# idle_prompt ("Claude is waiting for your input") is never rung (2026-11-14, the user:
+# "notifies me even when there's nothing for me to do"). It fires after ANY turn
+# sits idle -- ~103 rings in three days -- and repeats the Stop hook's chime for the
+# same turn. The Stop hook now rings exactly when the session is done
+# (hooks/lib/session-is-done.mjs), so idle_prompt carries no extra signal.
+# Permission prompts and push notifications still ring below.
 case "$IN" in
   *'"notification_type":"idle_prompt"'*)
-    SID=$(printf '%s' "$IN" | sed -n 's/.*"session_id":"\([A-Za-z0-9-]*\)".*/\1/p' | head -1)
-    if [ -n "$SID" ] && [ -f "$HOME/.claude/session-state/$SID.bg" ]; then
-      RUNNING=$(tr -d '[:space:]' < "$HOME/.claude/session-state/$SID.bg" 2>/dev/null)
-      case "$RUNNING" in ''|*[!0-9]*) RUNNING=0 ;; esac
-      if [ "$RUNNING" -gt 0 ]; then
-        printf '%s {"hook_event_name":"NotificationSuppressed","notification_type":"idle_prompt","session_id":"%s","running_bg_tasks":%s}\n' \
-          "$(date +%FT%T)" "$SID" "$RUNNING" >> "$HOME/.claude/hook-events.log"
-        [ -n "${CLAUDE_NOTIF_DEBUG:-}" ] && echo "SUPPRESS (bg tasks running: $RUNNING)"
-        exit 0
-      fi
-    fi
-    ;;
+    printf '%s {"hook_event_name":"NotificationSuppressed","notification_type":"idle_prompt","reason":"stop-hook-covers-it"}\n' \
+      "$(date +%FT%T)" >> "$HOME/.claude/hook-events.log"
+    [ -n "${CLAUDE_NOTIF_DEBUG:-}" ] && echo "SUPPRESS (idle_prompt)"
+    exit 0 ;;
 esac
 
 if [ -f "$HOME/.claude/.enable-stop-notif" ]; then
