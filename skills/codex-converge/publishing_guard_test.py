@@ -63,6 +63,10 @@ DEPTH_SELECTOR_MODULE = 'review_eval.py'
 DEPTH_SELECTOR_IMPORTS = {'__future__', 'math', 're', 'dataclasses', 'typing'}
 
 
+#: The one subdirectory of published prose (the on-demand stage files split out of SKILL.md).
+REFERENCES_DIR = 'references'
+
+
 def python_modules() -> list[str]:
     """Every Python module in this directory, DERIVED rather than listed.
 
@@ -91,6 +95,15 @@ def published_files() -> list[str]:
             continue
         if os.path.isfile(os.path.join(HERE, f)):
             out.append(f)
+    # `references/` holds the stage prose split out of `SKILL.md` (2026-12-01), loaded on demand.
+    # It is the same published prose in a new place, so a guard reading only direct children
+    # would have stopped scanning ~85% of the skill text the day it moved. Bound stated: this one
+    # subdirectory, one level deep; other subdirectories keep their previous (unscanned) status.
+    ref_dir = os.path.join(HERE, REFERENCES_DIR)
+    if os.path.isdir(ref_dir):
+        for f in sorted(os.listdir(ref_dir)):
+            if not f.startswith('.') and os.path.isfile(os.path.join(ref_dir, f)):
+                out.append(f'{REFERENCES_DIR}/{f}')
     return out
 
 
@@ -292,7 +305,8 @@ class EveryPublishedFileIsScanned(unittest.TestCase):
         self.assertEqual(mods & rest, set())
         # Asserted in BOTH directions and against named members, so a derivation that silently
         # dropped a class would fail here rather than read as a smaller clean set.
-        for name in ('SKILL.md', 'run-codex.sh', 'review-output.schema.json'):
+        for name in ('SKILL.md', 'run-codex.sh', 'review-output.schema.json',
+                     f'{REFERENCES_DIR}/codex-cli.md', f'{REFERENCES_DIR}/review-rounds.md'):
             self.assertIn(name, rest, f'{name} is published and must be scanned')
         self.assertIn('loop.py', mods)
 
